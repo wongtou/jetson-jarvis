@@ -192,6 +192,7 @@ test -f "$HOME/.config/jetson-voice/web-dialogue.enabled" && echo '已启用网�
 | --- | --- |
 | 启动后一直没有就绪播报 | 运行 `journalctl --user-unit=jarvis.service -b -n 60 --no-pager`；检查 USB 声卡、扬声器和模型下载是否完成。 |
 | 能唤醒，随后提示额度、权限或网络问题 | 按播报区分识别、对话或合成。先核对百炼密钥的地域及额度，再检查 Jetson 的代理。改密钥后重启语音服务。 |
+| 仅播放唤醒词却出现“调用语音识别” | 房间扬声器回放测试中出现过这个现象。用 Windows 的 `wake-stop` 场景复现，它在临时进程里拦截云调用。比较 `等待问题 5 秒` 和 `调用语音识别` 两类日志，再核对麦克风是否拾到了紧接唤醒词的其他声音。 |
 | 网页没弹出，或浏览器里能聊天但助手收不到回复 | 先检查本机代理端口，再执行 `curl --noproxy '*' -fsS http://127.0.0.1:18880/health` 并检查 `journalctl --user-unit=jarvis-web-bridge.service -b -n 40`。健康接口可通之后仍需在专用窗口验证登录。 |
 | 实体按键没反应 | 运行 `journalctl --user-unit=jarvis-buttons.service -b -f`，短按对应键，查看是否出现 `KEY1: start` 或 `KEY2: stop`。 |
 | 从 Windows 观察日志、复现语音问题 | 进入 [Windows 调试指南](windows-debug/README.md)。包括 SSH 状态检查、启动和关闭提示的房间录音比对、离线结束口令以及多轮对话测试。 |
