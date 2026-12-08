@@ -1,87 +1,201 @@
 # Jetson 贾维斯
 
-运行在 JetArm 的 Jetson Orin NX 上的中文语音助手。短按扩展板 KEY1 启动，听到就绪播报后说“贾维斯”。说“先这样”结束本轮对话，短按 KEY2 或点桌面的“关闭贾维斯”会播报“贾维斯已下线”并退出。固定提示音可离线播放。
+贾维斯是运行在 Jetson Orin NX 上的中文语音助手。说“贾维斯，二加二等于几”，它会应一声、查询答案，再用中文男声回答。回答结束后有 15 秒可以直接追问。说“先这样”会结束这轮对话，回到本地唤醒待命。Windows 只用于开发和现场调试，日常运行需要的程序都在 Jetson 上。
 
-## 仓库内容
+## 已装好的设备：改密钥、登录、启停
 
-| 目录 | 内容 |
+| 想做什么 | 在哪里操作 |
 | --- | --- |
-| `jetson-voice/` | 离线唤醒、结束口令、连续对话、语音识别与合成、中文数字朗读、启动和关闭播报、GPIO 按键 |
-| `jetson-voice/sounds/` | 板上实际使用的男声提示音和状态音 |
-| `jetson-voice/models/` | Silero VAD、中文关键词模型、词表和结束口令识别器词表 |
-| `web/` | 网页对话桥接的启动、就绪检查、激活脚本和当前设备的源码补丁 |
-| `systemd/`、`desktop/` | 用户服务、服务配置和桌面图标 |
-| `config/` | 本机代理、语音服务密钥与网页桥接的配置模板 |
+| 更换语音 API 密钥 | 在 Jetson 上运行 `vi ~/.config/jetson-voice/env`，修改 `DASHSCOPE_API_KEY`。当前设备的完整路径是 `/home/jetson/.config/jetson-voice/env`。保存后运行 `systemctl --user restart jarvis.service`。 |
+| 登录或更换 ChatGPT 账号 | 进入 **Jetson 图形桌面**，在贾维斯专用的 Chrome 窗口打开 ChatGPT 并登录。可以用直连显示器，也可以用 NoMachine 操作同一个桌面。窗口没打开时，执行 `systemctl --user restart jarvis-web-browser.service jarvis-web-bridge.service`。 |
+| 开始使用 | 短按扩展板 **KEY1**，或双击桌面的“贾维斯语音助手”。听到就绪提示后说“贾维斯”。 |
+| 结束对话或关闭程序 | 说“先这样”会结束对话，下一次需要重新唤醒。短按 **KEY2** 或双击“关闭贾维斯”会停止监听，播完“贾维斯已下线”后退出。 |
+| 改 Jetson 本机代理 | 编辑 `~/.config/jetson-voice/jetson-clash.env`，保持端口与 Jetson 自己的 Clash 一致；重启正在使用的语音、浏览器和桥接服务。 |
 
-## 在另一台 Jetson 恢复
+`env` 里的密钥来自**阿里云百炼北京地域**，供实时语音识别、动态语音合成以及可选的通义对话后端使用。ChatGPT 网页后端使用浏览器登录。`web-bridge.json` 的 `api_keys` 是随机生成的**本机桥接密钥**，由同一台板上的两个进程共用。[百炼 API Key 获取说明](https://help.aliyun.com/zh/model-studio/get-api-key)
 
-以下步骤面向新的 Ubuntu 22.04 环境，在仓库根目录运行。原设备的语音环境使用 Python 3.10，网页桥接使用 Python 3.11。音频设备为 USB PnP Audio Device，物理按键绑定针对这款 JetArm 扩展板。
+## 从语音复读到可连续对话的助手
 
-### 语音助手
+| 开发阶段 | 设计和实际行为 | 代码 |
+| --- | --- | --- |
+| 打通麦克风和扬声器 | Jetson 以 16 kHz 单声道录音，Silero VAD 处理人声片段。早期的语音复读测试依次验证了麦克风、百炼识别、合成和 USB 扬声器。音频设备根据 PulseAudio 名称选择。 | [voice.py](jetson-voice/voice.py) · [usb_audio.py](jetson-voice/usb_audio.py) |
+| 加入离线唤醒和本地结束口令 | 待命时在板上检测人声和“贾维斯”，普通谈话留在本机。只说唤醒词会响一声，再等 5 秒；唤醒词和问题也可以一句说完。续聊时用关键词检测和本地中文 Paraformer 复核“先这样”。如果本地漏检但云识别返回结束口令，会在发送给对话模型前结束本轮。 | [jarvis.py](jetson-voice/jarvis.py) · [关键词表](jetson-voice/models/kws/keywords.txt) |
+| 让等待和追问更自然 | 检测到问题说完后，播放本地应答音并开始识别。回答仍未就绪时，约 3 秒和 10 秒各有提示。回答播完才开始计算 15 秒续聊窗口；窗口内开口可以把话说完。超时或主动结束会清空本轮本地历史。 | [对话循环](jetson-voice/jarvis.py) |
+| 选择对话后端 | 基础安装使用百炼 `qwen-flash`。启用网页桥接后，在同一轮里沿用网页会话 ID，以便直接在原对话框追问。系统提示要求简短、适合朗读的中文回答。网页处理的是识别后的文字，音频仍由百炼处理。 | [jarvis_dialogue.py](jetson-voice/jarvis_dialogue.py) · [网页适配补丁](web/jetson.patch) |
+| 做好声音和故障反馈 | 动态回答用 `Andre` 音色，数字在送去合成前先按中文规则转换。启动、就绪、等待、关闭、网络或额度等固定提示保存在本地，播放这些提示无需重新合成。 | [数字朗读](jetson-voice/spoken_numbers.py) · [错误分类](jetson-voice/service_errors.py) · [提示音](jetson-voice/sounds) |
+| 脱离 Windows 独立运行 | 桌面按钮和板载按键都控制同一个 systemd 用户服务。启动时先播报并加载模型，收到麦克风音频后才报告就绪。KEY1 启动、KEY2 关闭，按键监听可随用户会话启动。 | [启动与关闭播报](jetson-voice/jarvis_startup.py) · [实体按键](jetson-voice/jarvis_buttons.py) · [用户服务](systemd) |
 
-系统需有 PulseAudio 客户端、libgpiod 1.x 工具、Python venv 和能访问 `/dev/gpiochip0` 的桌面用户。以下命令还原模型和语音程序。约 78 MiB 的结束口令识别模型会从固定版本下载；脚本会验证它与原板文件的 SHA-256 一致。
+## 在新 Jetson 上安装
 
-```sh
+以下命令从一台已有 **Jetson Linux 桌面**的新设备开始，在普通桌面用户的终端执行。原板实测为 Jetson Orin NX、Jetson Linux R36.3、Ubuntu 22.04.4 ARM64、Python 3.10，使用 USB PnP 麦克风和扬声器。按钮来自 JetArm 的窄扩展板。没有这块扩展板也可以从桌面或命令行使用。
+
+### 1. 安装系统包并取得源码
+
+```bash
+sudo apt update
+sudo apt install git ca-certificates curl python3.10-venv pulseaudio-utils gpiod \
+  netcat-openbsd libnotify-bin xdg-user-dirs gnome-terminal nano
+git clone https://github.com/wongtou/jetson-jarvis.git
+cd jetson-jarvis
+```
+
+公开仓库可以直接克隆，也可以下载 ZIP 后解压。后面的安装命令均从仓库根目录运行。
+
+```bash
+pactl list short sources
+pactl list short sinks
+```
+
+两份列表中都应有名称含 `USB_PnP_Audio_Device` 的 USB 设备。程序只选匹配的真实输入和输出。换用其他声卡时，可按照两份列表修改 [usb_audio.py](jetson-voice/usb_audio.py) 里的 `pulse_device()`。
+
+### 2. 安装模型、Python 环境和服务文件
+
+```bash
 python3 tools/fetch_model.py
-cp -a jetson-voice "$HOME/"
+mkdir -p "$HOME/jetson-voice" "$HOME/.config/systemd/user/jarvis.service.d"
+cp -a jetson-voice/. "$HOME/jetson-voice/"
 python3.10 -m venv --system-site-packages "$HOME/jetson-voice/.venv"
-"$HOME/jetson-voice/.venv/bin/pip" install -r requirements-voice.txt
-mkdir -p "$HOME/.config/jetson-voice" "$HOME/.config/systemd/user/jarvis.service.d"
-install -m 600 config/env.example "$HOME/.config/jetson-voice/env"
-install -m 600 config/jetson-clash.env.example "$HOME/.config/jetson-voice/jetson-clash.env"
+"$HOME/jetson-voice/.venv/bin/python" -m pip install -r requirements-voice.txt
 cp systemd/jarvis.service systemd/jarvis-buttons.service "$HOME/.config/systemd/user/"
 cp systemd/jarvis.service.d/*.conf "$HOME/.config/systemd/user/jarvis.service.d/"
 ```
 
-在本机的 `~/.config/jetson-voice/env` 填入自己的 DashScope API 密钥。代理模板使用 Jetson 上 Clash 的 HTTP 混合端口 `127.0.0.1:7897`，请按新机器的配置调整。启用和检查服务可用以下命令。
+[语音依赖](requirements-voice.txt) 固定了 NumPy、ONNX Runtime、sherpa-onnx、sherpa-onnx-core 和 websocket-client 的版本。[模型脚本](tools/fetch_model.py) 下载约 78 MiB 的中文结束口令模型并核对 SHA-256；唤醒模型、VAD 和提示音随仓库提供。
 
-```sh
-systemctl --user daemon-reload
-systemctl --user enable --now jarvis-buttons.service
-systemctl --user start jarvis.service
-journalctl --user-unit=jarvis.service -b -f
+### 3. 填入自己的 API 密钥，选择联网方式
+
+```bash
+cfg="$HOME/.config/jetson-voice"
+install -d -m 700 "$cfg"
+test -e "$cfg/env" || install -m 600 config/env.example "$cfg/env"
+test -e "$cfg/jetson-clash.env" || install -m 600 config/jetson-clash.env.example "$cfg/jetson-clash.env"
+nano "$cfg/env"
 ```
 
-`systemctl --user stop jarvis.service` 会播放关闭语音并停止录音。需要让语音助手也随用户会话启动时，执行 `systemctl --user enable jarvis.service`。原板使用 `jetson` 账号，桌面图标的 Exec 路径是 `/home/jetson/jetson-voice/run.sh`；使用其他账号时先改成对应的绝对路径，再复制图标到桌面并允许启动。
-
-### 网页对话
-
-在已安装 Google Chrome 和 Python 3.11 的 Jetson 桌面环境中还原桥接。下面的提交和补丁共同对应板上的实际源码，包含连续追问沿用网页会话和读取页面回复的适配。[桥接上游](https://github.com/Octo-Lex/ChatGPT-Web2API)
+将文件中的一行改为下面的格式，用自己的密钥替换引号内的文字。nano 中按 **Ctrl+O、回车、Ctrl+X** 保存并退出。
 
 ```sh
+export DASHSCOPE_API_KEY='在这里填入自己的百炼密钥'
+```
+
+- **直接访问百炼**：在 `~/.config/jetson-voice/jetson-clash.env` 中将 `http_proxy=`、`https_proxy=` 的值留空，保留 `no_proxy`；服务会读取这个文件。
+- **使用原板的联网方案**：在 Jetson 安装 Clash Verge Rev 的 **Linux ARM64 Debian 包**，导入自己的订阅并启动代理。配置文件的两项代理地址默认为 `http://127.0.0.1:7897`，`no_proxy` 覆盖本机。用 `nc -zv 127.0.0.1 7897` 检查端口。下文的网页启动脚本会等待这个本机代理端口；只装基础语音助手时可选直连。[Clash Verge Rev 发布页](https://github.com/clash-verge-rev/clash-verge-rev/releases)
+
+原板使用 Clash Verge Rev 2.5.10。要安装同版，在 Jetson 执行下面两行，然后从应用菜单打开 Clash Verge，在“订阅”页导入自己的订阅链接、选中配置，并在“设置”核对混合端口。
+
+```bash
+curl -fL https://github.com/clash-verge-rev/clash-verge-rev/releases/download/v2.5.10/Clash.Verge_2.5.10_arm64.deb -o /tmp/jarvis-clash-arm64.deb
+sudo apt install /tmp/jarvis-clash-arm64.deb
+```
+
+### 4. 启动、停止和首次验收
+
+```bash
+systemctl --user daemon-reload
+systemctl --user start jarvis.service
+systemctl --user status jarvis.service --no-pager
+```
+
+听到就绪提示后，说“贾维斯，二加二等于几”。听完回答直接说“再加一呢”，最后说“先这样”。要确认程序退出，运行下面两行，预期听到关闭提示并看到 `inactive`。
+
+```bash
+systemctl --user stop jarvis.service
+systemctl --user is-active jarvis.service
+```
+
+想随用户会话自动启动助手时运行 `systemctl --user enable jarvis.service`。已有自动启动设置时，可用 `systemctl --user disable jarvis.service` 取消它，再只启用下面的按键服务。
+
+**实体按键**：在这款 JetArm 扩展板上，KEY1 是物理针脚 22（PY.01），KEY2 是针脚 7（PAC.06）。系统使用 libgpiod 1.x 的 `gpiofind` 和 `gpiomon`。NVIDIA 系统的 `jetson-gpio-common` 包提供权限规则。若当前账号无权访问 `/dev/gpiochip0`，安装该包、执行 `sudo usermod -aG gpio "$USER"` 并注销后重新登录。随后执行：
+
+```bash
+gpiofind PY.01
+gpiofind PAC.06
+systemctl --user enable --now jarvis-buttons.service
+```
+
+**桌面图标**：在 Jetson 图形终端执行下面的命令，两个入口都会使用当前账号的家目录。GNOME 若显示“允许启动”，右键图标选择该项。
+
+```bash
+desk=$(xdg-user-dir DESKTOP)
+mkdir -p "$desk"
+for src in desktop/Jetson-Voice*.desktop; do
+  dest="$desk/$(basename "$src")"
+  sed "s|/home/jetson/jetson-voice|$HOME/jetson-voice|g" "$src" > "$dest"
+  chmod +x "$dest"
+done
+```
+
+## 可选：使用登录后的 ChatGPT 网页对话
+
+只使用百炼对话时，到上一步就可以使用。要复现原板的网页后端，需有可用的 Jetson 图形桌面、已配置的本机 Clash、Google Chrome ARM64 和 Python 3.11。日常使用保留专用 Chrome 会话，由桥接将文本问题发给网页、取回答案。
+
+### 1. 安装 Chrome 和桥接
+
+```bash
+curl -fL https://dl.google.com/linux/direct/google-chrome-stable_current_arm64.deb -o /tmp/jarvis-chrome-arm64.deb
+dpkg-deb -f /tmp/jarvis-chrome-arm64.deb Architecture
+sudo apt install /tmp/jarvis-chrome-arm64.deb
+```
+
+上面的架构输出应是 `arm64`。语音依赖继续用 Python 3.10；网页桥接另建 3.11 环境。下面用 uv 安装独立的 Python 3.11。若机器已有带 venv 的 `python3.11`，也可以直接使用它执行 `-m venv`。[uv 的 Python 安装说明](https://docs.astral.sh/uv/guides/install-python/)
+
+```bash
 web="$HOME/.local/share/jarvis-web"
 mkdir -p "$web"
 git clone https://github.com/Octo-Lex/ChatGPT-Web2API.git "$web/app"
 git -C "$web/app" checkout --detach 497527dceabfa3f95961e23c291e618c5570f1ac
 git -C "$web/app" apply --check "$PWD/web/jetson.patch"
 git -C "$web/app" apply "$PWD/web/jetson.patch"
-python3.11 -m venv "$web/venv"
-"$web/venv/bin/pip" install "$web/app"
+python3.10 -m venv "$web/uv-tools"
+"$web/uv-tools/bin/pip" install uv
+"$web/uv-tools/bin/uv" python install 3.11
+py311=$("$web/uv-tools/bin/uv" python find --managed-python 3.11)
+"$py311" -m venv "$web/venv"
+"$web/venv/bin/python" -m pip install "$web/app"
 cp web/activate.py web/wait-browser.py web/open-chat-browser.sh "$web/"
 cp systemd/jarvis-web*.service "$HOME/.config/systemd/user/"
 ```
 
-为新安装生成本机桥接密钥。以下命令会保留已有配置。
+### 2. 生成本机桥接密钥并打开登录窗口
 
-```sh
+```bash
 python3 - <<'PY'
 import json, os, secrets
 from pathlib import Path
 home = Path.home()
-target = home / '.config/jetson-voice/web-bridge.json'
-if not target.exists():
-    config = json.loads(Path('config/web-bridge.json.example').read_text())
-    config['api_keys'] = [secrets.token_urlsafe(32)]
-    config['user_data_dir'] = str(home / '.local/share/jarvis-web/chrome-profile')
-    with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as out:
-        json.dump(config, out)
+dest = home / '.config/jetson-voice/web-bridge.json'
+if not dest.exists():
+    cfg = json.loads(Path('config/web-bridge.json.example').read_text())
+    cfg['api_keys'] = [secrets.token_urlsafe(32)]
+    cfg['user_data_dir'] = str(home / '.local/share/jarvis-web/chrome-profile')
+    with os.fdopen(os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as out:
+        json.dump(cfg, out)
 PY
 systemctl --user daemon-reload
 systemctl --user enable --now jarvis-web-browser.service jarvis-web-bridge.service
 ```
 
-在弹出的 Chrome 窗口登录自己的 ChatGPT 账号，再运行 `systemctl --user enable --now jarvis-web-activate.service`。激活服务会用两道连续的算术题验证网页对话，成功后才切换后端。语音识别和动态语音合成继续使用 DashScope。仓库中的配置均为模板，真实密钥、Clash 订阅、浏览器个人资料和会话记录保存在各自设备上。
+1. 在 **Jetson 桌面**找到刚打开的 Chrome 窗口。在 `chatgpt.com` 点击“登录”，在网页中完成账号验证。如果从 Windows 操作，用 NoMachine 打开 Jetson 桌面，登录那个窗口。
+2. 在该窗口手动发一条消息，确认能看见回复。登录保存在 Jetson 的 `~/.local/share/jarvis-web/chrome-profile/`。GitHub 登录、Windows 浏览器的 ChatGPT 会话与这里各自独立。
+3. 回到 Jetson 终端执行下面两行。激活程序会发两道连续的算术题，检查答案及会话 ID；两轮都通过才创建标志文件并启动贾维斯。
 
-## 模型与第三方代码
+```bash
+systemctl --user enable --now jarvis-web-activate.service
+test -f "$HOME/.config/jetson-voice/web-dialogue.enabled" && echo '已启用网页对话'
+```
 
-[Silero VAD](https://github.com/snakers4/silero-vad) 的许可随模型保存在 `jetson-voice/models/Silero-LICENSE.txt`。中文关键词检测使用 [sherpa-onnx 的 Wenetspeech Zipformer 模型](https://huggingface.co/csukuangfj/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01)。本地结束口令复核使用 [中文小型 Paraformer](https://huggingface.co/csukuangfj/sherpa-onnx-paraformer-zh-small-2024-03-09)。网页桥接上游的 MIT 许可位于 `web/UPSTREAM-LICENSE`。
+网页退出登录时，回到同一窗口重新登录即可。若首次激活失败，在网页能正常回答后执行 `systemctl --user restart jarvis-web-activate.service`。要切回百炼对话，先执行 `systemctl --user disable --now jarvis-web-activate.service`，再移除 `~/.config/jetson-voice/web-dialogue.enabled` 并开始新一轮对话。浏览器和桥接仅监听本机地址。
+
+## 排查问题
+
+| 看到或听到的现象 | 检查方法 |
+| --- | --- |
+| 启动后一直没有就绪播报 | 运行 `journalctl --user-unit=jarvis.service -b -n 60 --no-pager`；检查 USB 声卡、扬声器和模型下载是否完成。 |
+| 能唤醒，随后提示额度、权限或网络问题 | 按播报区分识别、对话或合成。先核对百炼密钥的地域及额度，再检查 Jetson 的代理。改密钥后重启语音服务。 |
+| 网页没弹出，或浏览器里能聊天但助手收不到回复 | 先检查本机代理端口，再执行 `curl --noproxy '*' -fsS http://127.0.0.1:18880/health` 并检查 `journalctl --user-unit=jarvis-web-bridge.service -b -n 40`。健康接口可通之后仍需在专用窗口验证登录。 |
+| 实体按键没反应 | 运行 `journalctl --user-unit=jarvis-buttons.service -b -f`，短按对应键，查看是否出现 `KEY1: start` 或 `KEY2: stop`。 |
+| 从 Windows 观察日志、复现语音问题 | 进入 [Windows 调试指南](windows-debug/README.md)。包括 SSH 状态检查、启动和关闭提示的房间录音比对、离线结束口令以及多轮对话测试。 |
+
+## 模型与上游项目
+
+[Silero VAD](https://github.com/snakers4/silero-vad) 的许可随模型保存在 [Silero-LICENSE.txt](jetson-voice/models/Silero-LICENSE.txt)。中文关键词模型来自 [sherpa-onnx Wenetspeech Zipformer](https://huggingface.co/csukuangfj/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01)，结束口令复核使用[中文小型 Paraformer](https://huggingface.co/csukuangfj/sherpa-onnx-paraformer-zh-small-2024-03-09)。网页桥接基于 [ChatGPT-Web2API](https://github.com/Octo-Lex/ChatGPT-Web2API)，使用[上游 MIT 许可](web/UPSTREAM-LICENSE)。

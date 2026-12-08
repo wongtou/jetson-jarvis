@@ -11,3 +11,5 @@ web-bridge.json
 jetson-clash.env
 web-dialogue.enabled
 /jetson-voice/models/stop-asr/model.int8.onnx
+/windows-debug/fixtures/
+/windows-debug/recordings/
