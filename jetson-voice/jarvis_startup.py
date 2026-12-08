@@ -7,10 +7,32 @@ import select
 import socket
 import subprocess
 import sys
+import time
+from urllib.parse import urlsplit
 
 from usb_audio import play, pulse_device
 
 SOUNDS = Path(__file__).resolve().parent / 'sounds'
+
+
+def wait_for_local_proxy(frames, timeout=25):
+    proxy = urlsplit(os.environ.get('https_proxy') or os.environ.get('HTTPS_PROXY') or '')
+    if proxy.hostname not in ('127.0.0.1', 'localhost', '::1'):
+        return True
+    port = proxy.port or (443 if proxy.scheme == 'https' else 80)
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            with socket.create_connection((proxy.hostname, port), timeout=0.3):
+                return True
+        except OSError:
+            now = time.monotonic()
+            if now >= deadline:
+                return False
+            # Drain microphone audio and startup cues while the proxy is starting.
+            retry_at = min(now + 0.5, deadline)
+            while time.monotonic() < retry_at:
+                next(frames)
 
 
 def feedback(sink):
@@ -38,6 +60,11 @@ def feedback(sink):
         command = read_command(2.5)
         if command is None:
             tick()
+    if command == b'PROXY_DOWN\n':
+        print('本机代理尚未就绪，继续离线监听。', flush=True)
+        for name in ('stage-asr', 'reason-network'):
+            play(sink, (SOUNDS / (name + '.pcm')).read_bytes())
+        return
     if command != b'READY\n':
         return
     print('就绪播报：可以开始对话。', flush=True)
@@ -58,7 +85,8 @@ def main(run=None):
         with subprocess.Popen(cmd, stdin=subprocess.PIPE) as player:
             def announce_ready(frames):
                 print('模型已加载，USB 麦克风已收到音频。', flush=True)
-                player.stdin.write(b'READY\n')
+                available = wait_for_local_proxy(frames)
+                player.stdin.write(b'READY\n' if available else b'PROXY_DOWN\n')
                 player.stdin.close()
                 # Discard our own prompts from this live microphone. Keep the
                 # same stream for the first user utterance so its onset is kept.

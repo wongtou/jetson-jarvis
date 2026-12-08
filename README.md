@@ -103,6 +103,16 @@ curl -fL https://github.com/clash-verge-rev/clash-verge-rev/releases/download/v2
 sudo apt install /tmp/jarvis-clash-arm64.deb
 ```
 
+如果 Jetson 断电后时钟会回到 1970 年，先在 Clash Verge 中开启“开机自启”，再在 Jetson 用户的终端运行下面的命令。它只替换这一项桌面自启命令，保留订阅和节点设置。时钟过早时，启动脚本会等系统校时后再打开 Clash。
+
+```bash
+entry="$HOME/.config/autostart/Clash Verge.desktop"
+sed -i "s|^Exec=/usr/bin/clash-verge[[:space:]]*$|Exec=/bin/sh \"$HOME/jetson-voice/start-clash.sh\"|" "$entry"
+grep '^Exec=' "$entry"
+```
+
+配置本机代理后，贾维斯会在就绪播报前检查代理端口，最多等待 25 秒。端口仍未打开时会播报语音识别网络异常，保留离线唤醒。代理恢复后可以直接再次提问。
+
 ### 4. 启动、停止和首次验收
 
 ```bash
