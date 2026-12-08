@@ -200,6 +200,19 @@ test -f "$HOME/.config/jetson-voice/web-dialogue.enabled" && echo '已启用网�
 
 网页退出登录时，回到同一窗口重新登录即可。若首次激活失败，在网页能正常回答后执行 `systemctl --user restart jarvis-web-activate.service`。要切回百炼对话，先执行 `systemctl --user disable --now jarvis-web-activate.service`，再移除 `~/.config/jetson-voice/web-dialogue.enabled` 并开始新一轮对话。浏览器和桥接仅监听本机地址。
 
+### 开机后免输桌面密钥环密码（可选）
+
+如果 Clash 随 GNOME 桌面启动，停在 Ubuntu 登录界面时，本机代理可能还没有监听。需要通电后直接对话的设备，可以在 Ubuntu 的“设置 → 用户”里为运行贾维斯的账户启用自动登录。能接触设备的人也能进入这个桌面。
+
+默认的 Chrome 配置继续使用系统密钥环。要给贾维斯单独使用免解锁的配置，先停掉 `jarvis-web-bridge.service` 和 `jarvis-web-browser.service`（用 `systemctl --user stop`），将 `~/.config/jetson-voice/web-bridge.json` 的 `user_data_dir` 改成当前用户主目录下 `.local/share/jarvis-web/chrome-unattended` 的**绝对路径**。用 `systemctl --user edit jarvis-web-browser.service` 添加以下两行。
+
+```ini
+[Service]
+Environment=JARVIS_WEB_UNATTENDED=1
+```
+
+执行 `systemctl --user start jarvis-web-browser.service jarvis-web-bridge.service`，在新窗口登录一次 ChatGPT。这个配置使用 Chrome 的基本密码存储，本机能读取配置目录的人更容易取得登录状态，请勿在该窗口保存账号密码。原来的浏览器配置仍可用于恢复。要切回去，停止这两个服务，移除上面的环境设置，把 `user_data_dir` 改回原路径，再启动两个服务。[Chromium 的 Linux 密码存储说明](https://chromium.googlesource.com/chromium/src.git/%2Bshow/c3ab4cdbf99d227e960cf6c425adef4ecfbbf5f9/docs/linux/password_storage.md)
+
 ## 排查问题
 
 | 看到或听到的现象 | 检查方法 |
