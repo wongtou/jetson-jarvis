@@ -22,7 +22,7 @@
 | --- | --- |
 | 更换语音 API 密钥 | 在 Jetson 上运行 `vi ~/.config/jetson-voice/env`，修改 `DASHSCOPE_API_KEY`。当前设备的完整路径是 `/home/jetson/.config/jetson-voice/env`。保存后运行 `systemctl --user restart jarvis.service`。 |
 | 登录或更换 ChatGPT 账号 | 进入 **Jetson 图形桌面**，在贾维斯专用的 Chrome 窗口打开 ChatGPT 并登录。可以用直连显示器，也可以用 NoMachine 操作同一个桌面。窗口没打开时，执行 `systemctl --user restart jarvis-web-browser.service jarvis-web-bridge.service`。 |
-| 开始使用 | 短按扩展板 **KEY1**，或双击桌面的“贾维斯语音助手”。听到就绪提示后说“贾维斯”。 |
+| 开始使用 | 短按扩展板 **KEY1**，或双击桌面的“贾维斯语音助手”。若开机后已经待命，再按 KEY1 会重播就绪提示。听到提示后说“贾维斯”。 |
 | 结束对话或关闭程序 | 说“先这样”会结束对话，下一次需要重新唤醒。短按 **KEY2** 或双击“关闭贾维斯”会停止监听，播完“贾维斯已下线”后退出。 |
 | 改 Jetson 本机代理 | 编辑 `~/.config/jetson-voice/jetson-clash.env`，保持端口与 Jetson 自己的 Clash 一致；重启正在使用的语音、浏览器和桥接服务。 |
 

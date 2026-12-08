@@ -49,8 +49,10 @@ def locate_buttons():
 
 
 def control(button):
+    # The reload hook asks a running assistant to announce readiness when idle.
+    verb = "reload-or-restart" if button.action == "start" else button.action
     result = subprocess.run(
-        ["systemctl", "--user", "--no-block", button.action, "jarvis.service"]
+        ["systemctl", "--user", "--no-block", verb, "jarvis.service"]
     )
     print(f"{button.name}: {button.action} jarvis.service, rc={result.returncode}",
           flush=True)

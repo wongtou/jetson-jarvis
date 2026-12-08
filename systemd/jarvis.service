@@ -8,6 +8,7 @@ StartLimitIntervalSec=0
 Type=notify
 WorkingDirectory=%h/jetson-voice
 ExecStart=%h/jetson-voice/start-jarvis.sh
+ExecReload=/bin/kill -USR1 $MAINPID
 Restart=on-failure
 RestartSec=8
 UMask=0077
