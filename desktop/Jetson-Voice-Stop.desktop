@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=关闭贾维斯
+Comment=停止语音助手并释放麦克风
+Exec=/home/jetson/jetson-voice/run.sh desktop-stop
+Icon=media-playback-stop
+Terminal=false
+StartupNotify=false
+Categories=AudioVideo;Audio;

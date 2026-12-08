@@ -1,0 +1,10 @@
+{
+  "host": "127.0.0.1",
+  "port": 18880,
+  "cdp_port": 19222,
+  "request_timeout": 150,
+  "tab_mode": "adopt",
+  "chrome_path": "/usr/bin/google-chrome-stable",
+  "user_data_dir": "/home/jetson/.local/share/jarvis-web/chrome-profile",
+  "api_keys": []
+}

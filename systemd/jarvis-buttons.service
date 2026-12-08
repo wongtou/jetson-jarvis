@@ -1,0 +1,10 @@
+[Unit]
+Description=JetArm physical buttons for Jarvis
+
+[Service]
+ExecStart=/usr/bin/python3 %h/jetson-voice/jarvis_buttons.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

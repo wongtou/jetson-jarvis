@@ -1,0 +1,13 @@
+[Unit]
+Description=Jarvis ChatGPT local web bridge
+PartOf=graphical-session.target
+Requires=jarvis-web-browser.service
+After=jarvis-web-browser.service
+[Service]
+UMask=0077
+ExecStartPre=/usr/bin/python3 %h/.local/share/jarvis-web/wait-browser.py
+ExecStart=%h/.local/share/jarvis-web/venv/bin/chatgpt-web2api --config %h/.config/jetson-voice/web-bridge.json
+Restart=on-failure
+RestartSec=30
+[Install]
+WantedBy=graphical-session.target

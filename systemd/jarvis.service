@@ -1,0 +1,20 @@
+[Unit]
+Description=Jarvis offline wake-word voice assistant
+Wants=pulseaudio.socket
+After=pulseaudio.socket
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+WorkingDirectory=%h/jetson-voice
+ExecStart=%h/jetson-voice/start-jarvis.sh
+Restart=on-failure
+RestartSec=8
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+TimeoutStopSec=5
+
+[Install]
+WantedBy=default.target
+

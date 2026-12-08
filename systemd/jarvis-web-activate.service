@@ -1,0 +1,13 @@
+[Unit]
+Description=Verify two ChatGPT web turns before switching Jarvis
+PartOf=graphical-session.target
+After=jarvis-web-bridge.service
+Wants=jarvis-web-bridge.service
+ConditionPathExists=!%h/.config/jetson-voice/web-dialogue.enabled
+[Service]
+Type=oneshot
+UMask=0077
+TimeoutStartSec=infinity
+ExecStart=/usr/bin/python3 %h/.local/share/jarvis-web/activate.py
+[Install]
+WantedBy=graphical-session.target

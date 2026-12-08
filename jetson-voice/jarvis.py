@@ -1,0 +1,362 @@
+"""Offline keyword-gated Chinese voice assistant for the Jetson USB audio device."""
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from contextlib import closing
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import queue
+import re
+import signal as process_signals
+import subprocess
+from threading import Event, Lock, Thread
+import time
+
+import numpy as np
+import sherpa_onnx
+import voice
+from jarvis_dialogue import request_reply
+from service_errors import ServiceFailure, service_call
+
+ROOT = Path(__file__).resolve().parent
+RATE = 16000
+STEP = voice.FRAME / RATE
+WAKE, STOP = '贾维斯', '先这样'
+LOG_LOCK = Lock()
+desktop_ready_requested = False
+
+
+def request_desktop_ready(signum, frame):
+    global desktop_ready_requested
+    desktop_ready_requested = True
+
+
+
+def event(message):
+    with LOG_LOCK:
+        print(f"{time.strftime('%H:%M:%S')} {message}", flush=True)
+
+class EndConversation(Exception):
+    """The local stop command takes precedence over the current turn."""
+
+
+def check_stopped(signal):
+    if signal is not None and signal.is_set():
+        raise EndConversation()
+
+
+def stop_text(text):
+    compact = re.sub(r'[\W_]+', '', text).replace('這', '这').replace('樣', '样')
+    return STOP in compact or '先就这样' in compact
+
+
+class Keywords:
+    def __init__(self, stop_only=False):
+        folder = ROOT / 'models/kws'
+        self.engine = sherpa_onnx.KeywordSpotter(
+            tokens=str(folder / 'tokens.txt'), encoder=str(folder / 'encoder.onnx'),
+            decoder=str(folder / 'decoder.onnx'), joiner=str(folder / 'joiner.onnx'),
+            keywords_file=str(folder / ('stop.txt' if stop_only else 'keywords.txt')), keywords_score=1.5,
+            keywords_threshold=0.22 if stop_only else 0.25, num_trailing_blanks=1, num_threads=1)
+
+    def first(self, pcm):
+        stream = self.engine.create_stream()
+        samples = np.frombuffer(pcm, '<i2').astype('float32') / 32768
+        stream.accept_waveform(RATE, samples)
+        stream.accept_waveform(RATE, np.zeros(10000, 'float32'))
+        stream.input_finished()
+        while self.engine.is_ready(stream):
+            self.engine.decode_stream(stream)
+            # The native result must be read once: another read can consume the hit.
+            result = self.engine.keyword_spotter.get_result(stream)
+            if result.keyword.strip() and result.timestamps:
+                return result.keyword.strip(), result.timestamps[-1]
+        return '', 0.0
+
+
+class LocalStop:
+    def __init__(self):
+        folder = ROOT / 'models/stop-asr'
+        self.asr = sherpa_onnx.OfflineRecognizer.from_paraformer(
+            tokens=str(folder / 'tokens.txt'), paraformer=str(folder / 'model.int8.onnx'),
+            num_threads=2)
+
+    def heard(self, pcm):
+        stream = self.asr.create_stream()
+        stream.accept_waveform(RATE, np.frombuffer(pcm, '<i2').astype('float32') / 32768)
+        self.asr.decode_stream(stream)
+        return stop_text(stream.result.text)
+
+
+class StopMonitor:
+    """A local keyword-only microphone stream stays open across prompts and playback."""
+    def __init__(self, mic, keys):
+        self.signal = Event()
+        self.closed = Event()
+        self.thread = Thread(target=self.listen, args=(mic, keys.engine), daemon=True)
+        self.thread.start()
+
+    def listen(self, mic, engine):
+        try:
+            stream = engine.create_stream()
+            with closing(voice.frames(mic, 0)) as frames:
+                for frame in frames:
+                    if self.closed.is_set():
+                        return
+                    stream.accept_waveform(RATE, np.frombuffer(frame, '<i2').astype('float32') / 32768)
+                    while engine.is_ready(stream):
+                        engine.decode_stream(stream)
+                        if engine.get_result(stream) == STOP:
+                            self.signal.set()
+                            return
+        except Exception as exc:
+            event('本地结束监听异常：' + type(exc).__name__)
+            self.signal.set()
+
+    def close(self):
+        self.signal.set()
+        self.closed.set()
+        self.thread.join(timeout=3)
+
+
+def play_until_stopped(sink, pcm, signal):
+    check_stopped(signal)
+    if signal is None:
+        voice.play(sink, pcm)
+        return
+    cmd = ['pacat', '--playback', '--raw', '--format=s16le', '--rate=24000',
+           '--channels=1', '--latency-msec=60', '--device=' + sink, '--client-name=Jarvis']
+    with os.fdopen(os.memfd_create('jarvis-playback'), 'w+b') as source:
+        source.write(pcm)
+        source.seek(0)
+        with subprocess.Popen(cmd, stdin=source) as proc:
+            deadline = time.monotonic() + len(pcm) / 48000 + 10
+            try:
+                while proc.poll() is None:
+                    if signal.wait(.04):
+                        raise EndConversation()
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('扬声器播放超时')
+                if proc.returncode:
+                    raise RuntimeError('扬声器播放失败')
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+
+@dataclass
+class Utterance:
+    pcm: bytes
+    speech_end: float
+
+
+def utterances(mic, vad, deadline, signal=None, on_start=None):
+    """A deadline applies to starting speech; a turn in progress can finish."""
+    vad.reset()
+    pre = deque(maxlen=46)
+    current = []
+    voiced = quiet = last_voice = 0
+    last_hint = float('-inf')
+    source = voice.frames(mic, 0, first_frame_timeout=8) if on_start else voice.frames(mic, 0)
+    with closing(source) as stream:
+        if on_start:
+            vad.probability(next(stream))
+            on_start(stream)
+            vad.reset()
+            event('离线待命')
+        for frame in stream:
+            if desktop_ready_requested and deadline is None and not current:
+                return
+            check_stopped(signal)
+            probability = vad.probability(frame)
+            if not current:
+                now = time.monotonic()
+                if deadline is not None:
+                    if now < deadline and probability >= .15:
+                        last_hint = now
+                    if now >= deadline and (last_hint < deadline - .24 or now > deadline + .24):
+                        return
+                pre.append(frame)
+                voiced = voiced + 1 if probability >= 0.40 else 0
+                if voiced < 2:
+                    continue
+                current = list(pre)
+                pre.clear()
+                last_voice = len(current)
+            else:
+                current.append(frame)
+            if probability >= 0.35:
+                last_voice = len(current)
+                quiet = 0
+            else:
+                quiet += 1
+            if quiet < 25 and len(current) < 938:
+                continue
+            yield Utterance(b''.join(current), last_voice * STEP)
+            current = []
+            quiet = voiced = 0
+            vad.reset()
+
+
+def conversation_input(mic, vad, keys, local_stop, deadline, signal=None, on_start=None):
+    active = deadline is not None
+    with closing(utterances(mic, vad, deadline, signal, on_start)) as segments:
+        for utterance in segments:
+            keyword, end = keys.first(utterance.pcm)
+            if keyword == STOP:
+                if active:
+                    return 'stop', None
+                continue
+            if keyword == WAKE:
+                if utterance.speech_end - end < 0.40:
+                    return 'wake', None
+                # Start near the last wake syllable so a joined question is not clipped.
+                tail = utterance.pcm[int((end + .08) * RATE) * 2:]
+                if keys.first(tail)[0] == STOP or local_stop.heard(tail):
+                    return 'stop', None
+                check_stopped(signal)
+                return 'ask', tail
+            if active:
+                if local_stop.heard(utterance.pcm):
+                    return 'stop', None
+                check_stopped(signal)
+                return 'ask', utterance.pcm
+    if not active and desktop_ready_requested:
+        return 'desktop-ready', None
+    return 'timeout', None
+
+
+def ask_cloud(audio, history, show_text, signal):
+    check_stopped(signal)
+    event('调用语音识别')
+    chunks = queue.Queue()
+    for i in range(0, len(audio), 6400):
+        chunks.put(audio[i:i + 6400])
+    chunks.put(None)
+    with service_call('asr'):
+        text = voice.transcribe(chunks).strip()
+    check_stopped(signal)
+    if stop_text(text):
+        signal.set()
+        raise EndConversation()
+    if not text:
+        raise ServiceFailure('asr', 'unclear')
+    if show_text:
+        event('问题：' + text)
+    question = {'role': 'user', 'content': text}
+    check_stopped(signal)
+    event('调用对话模型')
+    reply = request_reply(question, history)
+    if show_text:
+        event('回答：' + reply['content'])
+    check_stopped(signal)
+    event('调用语音合成')
+    with service_call('tts'):
+        pcm = voice.synthesize(reply['content'])
+    return question, reply, pcm
+
+
+def answer(audio, history, output, worker, show_text, signal):
+    start = time.monotonic()
+    task = worker.submit(ask_cloud, audio, list(history), show_text, signal)
+    output('ack', signal=signal)
+    cues = deque([(3, 'pending'), (10, 'waiting')])
+    while not task.done():
+        check_stopped(signal)
+        if cues and time.monotonic() - start >= cues[0][0]:
+            output(cues.popleft()[1], signal=signal)
+        try:
+            task.result(timeout=.08)
+        except FutureTimeout:
+            continue
+    question, reply, pcm = task.result()
+    check_stopped(signal)
+    output('answer', pcm, signal)
+    history.extend((question, reply))
+
+
+def run(sink, show_text, on_start):
+    global desktop_ready_requested
+    process_signals.signal(process_signals.SIGUSR1, request_desktop_ready)
+    mic = voice.pulse_device('sources')
+    subprocess.run(['pactl', 'set-source-mute', mic, '0'], check=True)
+    vad, keys = voice.VoiceActivity(), Keywords()
+    stop_keys, local_stop = Keywords(stop_only=True), LocalStop()
+    sounds = {p.stem: p.read_bytes() for p in (ROOT / 'sounds').glob('*.pcm')
+              if not p.name.startswith('startup-')}
+
+    def output(name, pcm=None, signal=None):
+        check_stopped(signal)
+        event('播放 ' + name)
+        play_until_stopped(sink, sounds[name] if pcm is None else pcm, signal)
+
+    deadline = None
+    monitor = None
+    history = deque(maxlen=12)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        while True:
+            try:
+                action, pcm = conversation_input(
+                    mic, vad, keys, local_stop, deadline, monitor.signal if monitor else None, on_start)
+                on_start = None
+                if action == 'desktop-ready':
+                    desktop_ready_requested = False
+                    output('桌面就绪播报', (ROOT / 'sounds/startup-ready.pcm').read_bytes())
+                    continue
+                if action in ('wake', 'ask') and monitor is None:
+                    monitor = StopMonitor(mic, stop_keys)
+                if action == 'ask':
+                    answer(pcm, history, output, worker, show_text, monitor.signal)
+                    deadline = time.monotonic() + 15
+                    event('续聊 15 秒')
+                    continue
+                if action == 'wake':
+                    event('本地唤醒')
+                    output('ready', signal=monitor.signal)
+                    deadline = time.monotonic() + 5
+                    event('等待问题 5 秒')
+                    continue
+            except EndConversation:
+                action = 'stop'
+            except ServiceFailure as exc:
+                if monitor and monitor.signal.is_set():
+                    action = 'stop'
+                else:
+                    action = 'service-error'
+                    failure_prompts = exc.prompts()
+                    event('本轮服务故障：' + str(exc))
+            except Exception as exc:
+                if monitor is None:
+                    raise
+                action = 'error'
+                event('本轮未完成：' + type(exc).__name__)
+            if monitor:
+                monitor.close()
+                monitor = None
+            history.clear()
+            deadline = None
+            if action == 'stop':
+                event('本地结束')
+                output('end')
+            elif action == 'service-error':
+                for prompt in failure_prompts:
+                    output(prompt)
+            elif action == 'error':
+                output('error')
+            else:
+                event('等待超时')
+            event('离线待命')
+
+
+def main():
+    from jarvis_startup import main as start
+    start(run)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+

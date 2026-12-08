@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+chrome-profile/
+diagnostics/
+*.log
+.env
+env
+web-bridge.json
+jetson-clash.env
+web-dialogue.enabled
+/jetson-voice/models/stop-asr/model.int8.onnx

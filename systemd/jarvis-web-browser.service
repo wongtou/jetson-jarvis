@@ -1,0 +1,11 @@
+[Unit]
+Description=Jarvis ChatGPT sign-in window
+PartOf=graphical-session.target
+After=graphical-session-pre.target
+[Service]
+Type=simple
+ExecStart=%h/.local/share/jarvis-web/open-chat-browser.sh
+Restart=on-failure
+RestartSec=15
+[Install]
+WantedBy=graphical-session.target

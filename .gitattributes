@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.pcm binary
+*.wav binary
+*.onnx binary
+*.patch -text

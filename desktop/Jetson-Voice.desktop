@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=贾维斯语音助手
+Comment=启动贾维斯并查看离线待机与对话状态
+Exec=/home/jetson/jetson-voice/run.sh
+Icon=audio-input-microphone
+Terminal=true
+Categories=AudioVideo;Audio;
