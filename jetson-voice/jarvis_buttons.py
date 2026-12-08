@@ -3,6 +3,9 @@
 import select
 import subprocess
 import time
+from pathlib import Path
+
+from usb_audio import pulse_device
 
 BUTTONS = {
     "PY.01": ("KEY1", "start"),  # Header pin 22, BCM 25
@@ -12,6 +15,7 @@ MIN_PRESS_NS = 30_000_000
 MAX_PRESS_NS = 2_000_000_000
 BOUNCE_NS = 100_000_000
 POWER_HOLD_NS = 3_000_000_000
+POWEROFF_PROMPT = Path(__file__).resolve().parent / "sounds" / "poweroff.wav"
 
 
 class Button:
@@ -80,6 +84,12 @@ def locate_buttons():
 
 def control(button, action):
     if action == "poweroff":
+        try:
+            sink = pulse_device("sinks", timeout=2)
+            subprocess.run(["paplay", "--device=" + sink, str(POWEROFF_PROMPT)],
+                           check=True, timeout=6)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            print(f"{button.name}: poweroff announcement unavailable: {exc}", flush=True)
         command = ["busctl", "--system", "call", "org.freedesktop.login1",
                    "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
                    "PowerOff", "b", "false"]

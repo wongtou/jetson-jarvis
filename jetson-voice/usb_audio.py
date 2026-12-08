@@ -2,8 +2,9 @@
 import subprocess
 
 
-def pulse_device(kind):
-    lines = subprocess.check_output(['pactl', 'list', 'short', kind], text=True).splitlines()
+def pulse_device(kind, *, timeout=None):
+    lines = subprocess.check_output(['pactl', 'list', 'short', kind], text=True,
+                                    timeout=timeout).splitlines()
     names = [line.split('\t')[1] for line in lines]
     matches = [n for n in names if '.usb-' in n and 'USB_PnP_Audio_Device' in n and not n.endswith('.monitor')]
     if len(matches) != 1:

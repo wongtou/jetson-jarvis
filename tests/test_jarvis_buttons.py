@@ -1,7 +1,7 @@
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "jetson-voice"))
 import jarvis_buttons as buttons
@@ -50,3 +50,23 @@ class ButtonTests(unittest.TestCase):
         self.assertEqual(self.right.edge(True, buttons.POWER_HOLD_NS), "poweroff")
         self.assertIsNone(self.right.hold_timeout())
         self.assertIsNone(self.right.edge(True, buttons.POWER_HOLD_NS + 1))
+
+    def test_poweroff_plays_prompt_before_request(self):
+        with patch.object(buttons, "pulse_device", return_value="usb"), \
+                patch.object(buttons.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            buttons.control(self.right, "poweroff")
+        self.assertEqual(run.call_args_list, [
+            call(["paplay", "--device=usb", str(buttons.POWEROFF_PROMPT)], check=True, timeout=6),
+            call(["busctl", "--system", "call", "org.freedesktop.login1",
+                  "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+                  "PowerOff", "b", "false"]),
+        ])
+
+    def test_unavailable_speaker_still_allows_poweroff(self):
+        with patch.object(buttons, "pulse_device", side_effect=RuntimeError("missing speaker")), \
+                patch.object(buttons.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            buttons.control(self.right, "poweroff")
+        run.assert_called_once()
+        self.assertIn("PowerOff", run.call_args.args[0])

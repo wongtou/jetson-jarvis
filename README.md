@@ -24,7 +24,7 @@
 | 登录或更换 ChatGPT 账号 | 进入 **Jetson 图形桌面**，在贾维斯专用的 Chrome 窗口打开 ChatGPT 并登录。可以用直连显示器，也可以用 NoMachine 操作同一个桌面。窗口没打开时，执行 `systemctl --user restart jarvis-web-browser.service jarvis-web-bridge.service`。 |
 | 开始使用 | 短按扩展板 **KEY1**，或双击桌面的“贾维斯语音助手”。若开机后已经待命，再按 KEY1 会重播就绪提示。听到提示后说“贾维斯”。 |
 | 结束对话或关闭程序 | 说“先这样”会结束对话，下一次需要重新唤醒。短按 **KEY2** 或双击“关闭贾维斯”会停止监听，播完“贾维斯已下线”后退出。 |
-| 关闭整台 Jetson | 持续按住右侧 **T2（KEY2）** 满 **3 秒**，板子会开始正常关机。 |
+| 关闭整台 Jetson | 持续按住右侧 **T2（KEY2）** 满 **3 秒**，听到“Jetson 即将关机”就可以松手。播完后板子会正常关机。 |
 | 改 Jetson 本机代理 | 编辑 `~/.config/jetson-voice/jetson-clash.env`，保持端口与 Jetson 自己的 Clash 一致；重启正在使用的语音、浏览器和桥接服务。 |
 
 `env` 里的密钥来自**阿里云百炼北京地域**，供实时语音识别、动态语音合成以及可选的通义对话后端使用。ChatGPT 网页后端使用浏览器登录。`web-bridge.json` 的 `api_keys` 是随机生成的**本机桥接密钥**，由同一台板上的两个进程共用。[百炼 API Key 获取说明](https://help.aliyun.com/zh/model-studio/get-api-key)
@@ -138,7 +138,7 @@ gpiofind PAC.06
 systemctl --user enable --now jarvis-buttons.service
 ```
 
-右键在松手时判断短按。持续按满 3 秒会立即通过系统登录服务请求关机，松手时不会再触发一次短按。按住超过 2 秒、但未满 3 秒就松手，不执行操作。按键服务独立运行，关闭贾维斯后仍可用右键关机。
+右键在松手时判断短按。持续按满 3 秒后，按键服务通过 USB 音箱播放本地录音 `sounds/poweroff.wav`，播完再请求关机。关机提示可以离线播放，贾维斯退出后也有效。音箱断开或播放失败时，板子仍会正常关机。按住超过 2 秒、但未满 3 秒就松手，不执行操作。
 
 **桌面图标**：在 Jetson 图形终端执行下面的命令，两个入口都会使用当前账号的家目录。GNOME 若显示“允许启动”，右键图标选择该项。
 
