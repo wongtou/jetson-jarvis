@@ -15,6 +15,7 @@ import time
 import numpy as np
 import sherpa_onnx
 import voice
+import voice_admin
 from jarvis_dialogue import request_reply
 from service_errors import ServiceFailure, service_call
 from spoken_reply import Conversation, FIRST_PAGE, NEXT_PAGE, wants_detail, wants_more
@@ -22,7 +23,7 @@ from spoken_reply import Conversation, FIRST_PAGE, NEXT_PAGE, wants_detail, want
 ROOT = Path(__file__).resolve().parent
 RATE = 16000
 STEP = voice.FRAME / RATE
-WAKE, STOP = '贾维斯', '先这样'
+WAKE, ADMIN, STOP = '贾维斯', '奥特曼', '先这样'
 LOG_LOCK = Lock()
 desktop_ready_requested = False
 
@@ -200,11 +201,22 @@ def utterances(mic, vad, deadline, signal=None, on_start=None):
 
 
 def conversation_input(mic, vad, keys, local_commands, deadline, signal=None, on_start=None,
-                       *, has_remainder=False):
+                       *, has_remainder=False, settings_mode=False):
     active = deadline is not None
     with closing(utterances(mic, vad, deadline, signal, on_start)) as segments:
         for utterance in segments:
             keyword, end = keys.first(utterance.pcm)
+            local_text = None
+            # A standalone three-syllable wake word is sometimes too short for KWS.
+            if keyword == ADMIN or (not keyword and utterance.speech_end <= 3.5):
+                local_text = local_commands.transcribe(utterance.pcm)
+                match = re.match(r'^\s*(?:嘿|喂|你好)?[\s，,。！!]*[奥奧]\s*特\s*曼[\s，,。！!？?]*', local_text)
+                if match:
+                    command = local_text[match.end():].strip()
+                    if not command:
+                        return 'admin-wake', None
+                    if re.search(r'设置|音量|声音|模型|思考|回答|调[大小高低]', command):
+                        return 'admin-command', command
             if keyword == STOP:
                 if active:
                     return 'stop', None
@@ -220,10 +232,12 @@ def conversation_input(mic, vad, keys, local_commands, deadline, signal=None, on
                 pcm = utterance.pcm
             else:
                 continue
-            text = local_commands.transcribe(pcm)
+            text = local_text if local_text is not None else local_commands.transcribe(pcm)
             check_stopped(signal)
             if stop_text(text):
                 return 'stop', None
+            if settings_mode and keyword != WAKE:
+                return 'admin-command', text
             if has_remainder and wants_more(text):
                 return 'resume', text
             return 'ask', pcm
@@ -326,6 +340,25 @@ def play_page(conversation, budget, output, worker, signal, *, acknowledge=False
         output('more', signal=signal)
 
 
+def admin_turn(text, topic, sink, worker, signal, output, feedback):
+    if not text.strip():
+        feedback(['clarify'], signal)
+        return topic
+    task = worker.submit(voice_admin.choose, text, topic, lambda: check_stopped(signal))
+    output('ack', signal=signal)
+    choice = await_stage(task, output, signal, waiting_for_model=True)
+    if choice['action'] == 'exit':
+        raise EndConversation()
+    check_stopped(signal)
+    try:
+        new_topic, names = voice_admin.execute(choice, sink)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        event('设置操作异常：' + type(exc).__name__)
+        new_topic, names = None, ['failed']
+    feedback(names, signal)
+    return new_topic or topic
+
+
 def run(sink, show_text, on_start):
     global desktop_ready_requested
     process_signals.signal(process_signals.SIGUSR1, request_desktop_ready)
@@ -335,31 +368,54 @@ def run(sink, show_text, on_start):
     stop_keys, local_commands = Keywords(stop_only=True), LocalCommands()
     sounds = {p.stem: p.read_bytes() for p in (ROOT / 'sounds').glob('*.pcm')
               if not p.name.startswith('startup-')}
+    admin_sounds = {p.stem: p.read_bytes() for p in (ROOT / 'sounds/admin').glob('*.pcm')}
 
     def output(name, pcm=None, signal=None):
         check_stopped(signal)
         event('播放 ' + name)
         play_until_stopped(sink, sounds[name] if pcm is None else pcm, signal)
 
+    def settings_feedback(names, signal):
+        pcm = b''.join(admin_sounds[name] for name in names)
+        output('设置反馈', pcm, signal)
+
     deadline = None
     monitor = None
     conversation = Conversation()
+    settings_mode = False
+    settings_topic = None
     with ExitStack() as session:
         while True:
             try:
                 action, value = conversation_input(
                     mic, vad, keys, local_commands, deadline, monitor.signal if monitor else None,
-                    on_start, has_remainder=bool(conversation.remaining))
+                    on_start, has_remainder=bool(conversation.remaining), settings_mode=settings_mode)
                 on_start = None
                 if action == 'desktop-ready':
                     desktop_ready_requested = False
                     output('桌面就绪播报', (ROOT / 'sounds/startup-ready.pcm').read_bytes())
                     continue
-                if action in ('wake', 'ask') and monitor is None:
+                if action in ('wake', 'ask', 'admin-wake', 'admin-command') and monitor is None:
                     monitor = StopMonitor(mic, stop_keys)
                     worker = ThreadPoolExecutor(max_workers=1)
                     session.callback(worker.shutdown, wait=False)
                     session.callback(monitor.close)
+                if action in ('admin-wake', 'admin-command'):
+                    if not settings_mode:
+                        conversation = Conversation()
+                        settings_topic = None
+                    settings_mode = True
+                    if action == 'admin-wake':
+                        settings_feedback(['ready'], monitor.signal)
+                    else:
+                        settings_topic = admin_turn(value, settings_topic, sink, worker,
+                                                    monitor.signal, output, settings_feedback)
+                    deadline = time.monotonic() + 20
+                    event('设置入口等待 20 秒')
+                    continue
+                if action in ('ask', 'wake'):
+                    settings_mode = False
+                    settings_topic = None
                 if action in ('ask', 'resume'):
                     if action == 'resume':
                         resume_reply(value, conversation, output, worker, monitor.signal, local=True)
@@ -407,6 +463,8 @@ def run(sink, show_text, on_start):
                 session.close()
                 monitor = None
             conversation = Conversation()
+            settings_mode = False
+            settings_topic = None
             deadline = None
             if action == 'stop':
                 event('本地结束')

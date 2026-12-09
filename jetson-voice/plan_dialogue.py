@@ -6,6 +6,7 @@ import requests
 
 from plan_auth import RESOURCE, PlanAuthError, access_token
 from service_errors import ServiceFailure
+from voice_settings import read_profile
 
 
 def failure(status, code):
@@ -45,14 +46,18 @@ def read_reply(events, checkpoint=None):
 
 def request_plan_reply(question, history, instructions, model_file, *, checkpoint=None):
     try:
-        model = Path(model_file).read_text().strip()
-    except FileNotFoundError as exc:
+        model, effort = read_profile(Path(model_file))
+    except (FileNotFoundError, ValueError) as exc:
         raise ServiceFailure("chat", "access") from exc
-    if not model:
-        raise ServiceFailure("chat", "access")
+    return request_text(question, history, instructions, model, effort, checkpoint=checkpoint)
+
+
+def request_text(question, history, instructions, model, effort=None, *, checkpoint=None):
     messages = [{"role": m["role"], "content": m["content"]} for m in [*history, question]]
     body = {"model": model, "instructions": instructions, "input": messages,
             "store": False, "stream": True}
+    if effort is not None:
+        body["reasoning"] = {"effort": effort}
     try:
         token = access_token()
         if checkpoint:

@@ -11,6 +11,7 @@ import time
 from urllib.parse import urlsplit
 
 from usb_audio import play, pulse_device
+from voice_settings import CONFIG, saved_volume
 
 SOUNDS = Path(__file__).resolve().parent / 'sounds'
 
@@ -79,7 +80,8 @@ def main(run=None):
     with lock_path.open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         sink = pulse_device('sinks')
-        subprocess.run(['pactl', 'set-sink-volume', sink, '30%'], check=True)
+        volume = saved_volume(CONFIG / 'speaker-volume')
+        subprocess.run(['pactl', 'set-sink-volume', sink, f'{volume}%'], check=True)
         subprocess.run(['pactl', 'set-sink-mute', sink, '0'], check=True)
         cmd = [sys.executable, '-S', '-u', str(Path(__file__).resolve()), '--feedback', sink]
         with subprocess.Popen(cmd, stdin=subprocess.PIPE) as player:
