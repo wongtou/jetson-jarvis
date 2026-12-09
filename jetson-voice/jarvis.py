@@ -19,6 +19,7 @@ import voice_admin
 from jarvis_dialogue import request_reply
 from service_errors import ServiceFailure, service_call
 from spoken_reply import Conversation, FIRST_PAGE, NEXT_PAGE, wants_detail, wants_more
+from turn_status import LastTurn
 
 ROOT = Path(__file__).resolve().parent
 RATE = 16000
@@ -215,7 +216,7 @@ def conversation_input(mic, vad, keys, local_commands, deadline, signal=None, on
                     command = local_text[match.end():].strip()
                     if not command:
                         return 'admin-wake', None
-                    if re.search(r'设置|音量|声音|模型|思考|回答|调[大小高低]', command):
+                    if voice_admin.local_query(command) or re.search(r'设置|音量|声音|模型|思考|回答|调[大小高低]', command):
                         return 'admin-command', command
             if keyword == STOP:
                 if active:
@@ -294,31 +295,35 @@ def await_stage(task, output, signal, *, waiting_for_model=False):
     return task.result()
 
 
-def answer(audio, conversation, output, worker, show_text, signal):
+def answer(audio, conversation, output, worker, show_text, signal, *, progress=lambda stage: None):
+    progress('asr')
     task = worker.submit(recognize, audio, show_text, signal)
     output('ack', signal=signal)
     text = await_stage(task, output, signal)
     if conversation.remaining and wants_more(text):
-        resume_reply(text, conversation, output, worker, signal, local=False)
+        resume_reply(text, conversation, output, worker, signal, local=False, progress=progress)
         return
     question = {'role': 'user', 'content': text}
     event('调用对话模型')
+    progress('chat')
     task = worker.submit(request_reply, question, list(conversation.history),
                          checkpoint=lambda: check_stopped(signal))
     reply = await_stage(task, output, signal, waiting_for_model=True)
     if show_text:
         event('回答：' + reply['content'])
     conversation.begin_reply(question, reply)
-    play_page(conversation, None if wants_detail(text) else FIRST_PAGE, output, worker, signal)
+    play_page(conversation, None if wants_detail(text) else FIRST_PAGE, output, worker, signal,
+              progress=progress)
 
 
-def resume_reply(text, conversation, output, worker, signal, *, local):
+def resume_reply(text, conversation, output, worker, signal, *, local, progress=lambda stage: None):
     event('从上一段之后续播：' + ('本地识别' if local else '云端识别'))
     budget = None if wants_detail(text) or '全部' in text or '一口气' in text else NEXT_PAGE
-    play_page(conversation, budget, output, worker, signal, acknowledge=local)
+    play_page(conversation, budget, output, worker, signal, acknowledge=local, progress=progress)
 
 
-def play_page(conversation, budget, output, worker, signal, *, acknowledge=False):
+def play_page(conversation, budget, output, worker, signal, *, acknowledge=False, progress=lambda stage: None):
+    progress('tts')
     parts = conversation.page(budget)
     event(f'调用语音合成，本次播报 {len(parts)} 段')
     speech = voice.SpeechSession()
@@ -327,9 +332,11 @@ def play_page(conversation, budget, output, worker, signal, *, acknowledge=False
         if acknowledge:
             output('ack', signal=signal)
         for index, part in enumerate(parts):
+            progress('tts')
             pcm = await_stage(task, output, signal)
             if index + 1 < len(parts):
                 task = worker.submit(synthesize_part, speech, parts[index + 1], signal)
+            progress('play')
             output('answer', pcm, signal)
             conversation.played()
             event(f'播完 {index + 1}/{len(parts)} 段，{len(part)} 字')
@@ -344,14 +351,22 @@ def admin_turn(text, topic, sink, worker, signal, output, feedback):
     if not text.strip():
         feedback(['clarify'], signal)
         return topic
-    task = worker.submit(voice_admin.choose, text, topic, lambda: check_stopped(signal))
+    action = voice_admin.local_query(text)
     output('ack', signal=signal)
-    choice = await_stage(task, output, signal, waiting_for_model=True)
+    if action:
+        choice = {'action': action}
+    else:
+        task = worker.submit(voice_admin.choose, text, topic, lambda: check_stopped(signal))
+        choice = await_stage(task, output, signal, waiting_for_model=True)
     if choice['action'] == 'exit':
         raise EndConversation()
     check_stopped(signal)
     try:
-        new_topic, names = voice_admin.execute(choice, sink)
+        if choice['action'] in voice_admin.QUERIES:
+            task = worker.submit(voice_admin.execute, choice, sink)
+            new_topic, names = await_stage(task, output, signal)
+        else:
+            new_topic, names = voice_admin.execute(choice, sink)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         event('设置操作异常：' + type(exc).__name__)
         new_topic, names = None, ['failed']
@@ -373,10 +388,14 @@ def run(sink, show_text, on_start):
     def output(name, pcm=None, signal=None):
         check_stopped(signal)
         event('播放 ' + name)
-        play_until_stopped(sink, sounds[name] if pcm is None else pcm, signal)
+        try:
+            play_until_stopped(sink, sounds[name] if pcm is None else pcm, signal)
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            last_turn.finish('audio')
+            raise
 
     def settings_feedback(names, signal):
-        pcm = b''.join(admin_sounds[name] for name in names)
+        pcm = b''.join(admin_sounds[name] if name in admin_sounds else sounds[name] for name in names)
         output('设置反馈', pcm, signal)
 
     deadline = None
@@ -384,6 +403,8 @@ def run(sink, show_text, on_start):
     conversation = Conversation()
     settings_mode = False
     settings_topic = None
+    last_turn = LastTurn()
+    waiting_for_question = False
     with ExitStack() as session:
         while True:
             try:
@@ -401,6 +422,7 @@ def run(sink, show_text, on_start):
                     session.callback(worker.shutdown, wait=False)
                     session.callback(monitor.close)
                 if action in ('admin-wake', 'admin-command'):
+                    waiting_for_question = False
                     if not settings_mode:
                         conversation = Conversation()
                         settings_topic = None
@@ -417,25 +439,33 @@ def run(sink, show_text, on_start):
                     settings_mode = False
                     settings_topic = None
                 if action in ('ask', 'resume'):
+                    waiting_for_question = False
                     if action == 'resume':
-                        resume_reply(value, conversation, output, worker, monitor.signal, local=True)
+                        resume_reply(value, conversation, output, worker, monitor.signal,
+                                     local=True, progress=last_turn.progress)
                     else:
-                        answer(value, conversation, output, worker, show_text, monitor.signal)
+                        answer(value, conversation, output, worker, show_text, monitor.signal,
+                               progress=last_turn.progress)
+                    last_turn.finish('ok')
                     deadline = time.monotonic() + 15
                     event('续聊 15 秒')
                     continue
                 if action == 'wake':
+                    waiting_for_question = True
                     event('本地唤醒')
                     output('ready', signal=monitor.signal)
                     deadline = time.monotonic() + 5
                     event('等待问题 5 秒')
                     continue
             except EndConversation:
+                last_turn.finish('stopped')
                 action = 'stop'
             except ServiceFailure as exc:
                 if monitor and monitor.signal.is_set():
+                    last_turn.finish('stopped')
                     action = 'stop'
                 else:
+                    last_turn.fail(exc)
                     action = 'service-error'
                     failure_prompts = exc.prompts()
                     event('本轮服务故障：' + str(exc))
@@ -455,10 +485,14 @@ def run(sink, show_text, on_start):
                             event('故障提示播完，续聊 15 秒')
                             continue
             except Exception as exc:
+                last_turn.fail()
                 if monitor is None:
                     raise
                 action = 'error'
                 event('本轮未完成：' + type(exc).__name__)
+            if action == 'timeout' and waiting_for_question:
+                last_turn.save('timeout')
+            waiting_for_question = False
             if monitor:
                 session.close()
                 monitor = None

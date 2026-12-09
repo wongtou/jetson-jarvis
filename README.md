@@ -20,7 +20,7 @@
 
 ### 说“奥特曼”打开语音设置
 
-听到“设置已打开”后，直接说想改什么。设置入口用板上的离线中文识别，再把转写和可用动作交给已授权的 ChatGPT 套餐模型分类。Jetson 校验动作和参数，执行后读回实际音量或已保存的模型设置。设置播报使用本地录音。说“退出设置”或“先这样”可以结束，20 秒没有新指令也会回到待命。
+听到“设置已打开”后，直接说想查什么或改什么。Jetson 用离线中文识别听取口令。下表中的额度、余额和故障查询可以直接在本地识别意图。其他表述会交给已授权的 ChatGPT 套餐模型分类。Jetson 校验动作和参数，用本地录音播报结果。说“先这样”可以离开，20 秒没有新指令也会回到待命。
 
 | 可以这样说 | 结果 |
 | --- | --- |
@@ -29,10 +29,36 @@
 | “当前是什么模型？”“切到大模型” | 大、中、小分别对应 `gpt-6.2-astra`、`gpt-6.2-sol`、`gpt-6-luna`。下一次普通对话使用所选模型。 |
 | “把思考调低”“用中等思考”“切换到高思考” | 分别发送 `low`、`medium`、`high`。说“恢复默认思考”可交回接口决定。 |
 | “切到小模型，立即回答” | 一次保存小模型和 `none`。大、中模型要求至少低思考，不兼容的组合会得到语音提示。 |
+| “查一下 ChatGPT 额度”“五小时额度什么时候重置？” | 按需读取 Codex 账号的五小时和每周窗口，播报剩余百分比和北京时间。接口缺少某个窗口或重置时间时会说明。 |
+| “查阿里云余额”“阿里云账户还剩多少钱？” | 查询账户的可用现金余额。通过本地录音读出金额和币种。 |
+| “刚才为什么没回答？” | 离线读出最近一次普通对话的结果，能区分等待问题超时、识别、对话、合成和播放环节。设置查询和续聊窗口自然结束会保留上一条结果。 |
 
 音量持久化在 `~/.config/jetson-voice/speaker-volume`。同目录的 `chatgpt-plan.model` 第一行是模型标识，第二行可选，例如 `reasoning=low`。原来只有一行的配置继续使用服务端默认强度。管理员分类固定使用套餐内的中模型和低思考，独立于普通对话的选择。设置口令是功能入口，听得到设备并能对它说话的人都可以使用。[管理员提示词与动作](jetson-voice/voice_admin.py) · [设置文件](jetson-voice/voice_settings.py)
 
 [在自己的 Jetson 上搭建贾维斯 →](#在新-jetson-上安装)
+
+#### 给额度和余额查询授权
+
+两项查询可以独立启用。运行贾维斯的 Linux 用户需要能找到对应的 CLI，支持安装到 `~/.local/bin/`。故障查询开箱即可用，只在 `~/.config/jetson-voice/last-turn.status` 保存本轮阶段和结果。麦克风完全没有捕捉到的唤醒不会产生新记录。
+
+**ChatGPT 额度**　安装官方 Codex CLI，然后用贾维斯普通对话所用的同一个 ChatGPT 账号授权。这个独立登录用于读取 Codex 账户限额。查询运行 `account/rateLimits/read`，不发送对话，也不消耗一次模型回答。贾维斯单独获准使用的额度以 ChatGPT 用量页面为准。[Codex CLI](https://github.com/openai/codex) · [账户限额接口](https://developers.openai.com/codex/app-server/)
+
+```bash
+export CODEX_HOME="$HOME/.config/jetson-voice/codex-quota"
+export PATH="$HOME/.local/bin:$PATH"
+install -d -m 700 "$CODEX_HOME"
+codex -c 'cli_auth_credentials_store="file"' login --device-auth
+```
+
+**阿里云现金余额**　安装支持 OAuth 浏览器登录的官方 Linux ARM64 CLI。在 Jetson 桌面的终端执行下面第一行，用有账单查询权限的身份登录；中国站回车即可，地域填 `cn-qingdao`。第二行可手动核对余额。贾维斯按需读取 `AvailableCashAmount` 和 `Currency`，不保存金额。临时凭据由 CLI 自动续期，授权失效时重新登录即可。[官方安装包](https://github.com/aliyun/aliyun-cli#install) · [浏览器授权](https://help.aliyun.com/zh/cli/oauth-credentials) · [余额查询权限](https://help.aliyun.com/zh/user-center/developer-reference/api-calling-authorization)
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+aliyun configure --mode OAuth --profile jarvis-billing
+aliyun bssopenapi QueryAccountBalance --region cn-qingdao --profile jarvis-billing
+```
+
+仅需查询余额时，可以给专用 RAM 身份授予 `bss:DescribeAcccount`。首次使用 OAuth 的账号可能需要管理员启用官方 CLI 应用并分配使用身份。人在 Windows 时，可以在自己的 SSH 终端给登录命令加 `--no-browser`，按照提示在浏览器授权，将回调地址粘回自己的终端。
 
 ## 已装好的设备：改密钥、登录、启停
 
