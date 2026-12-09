@@ -20,6 +20,11 @@ SYSTEM = (
 
 
 def request_reply(question, history):
+    plan = CONFIG / 'chatgpt-plan.model'
+    if os.environ.get('JARVIS_DIALOGUE_BACKEND') == 'chatgpt-plan' or plan.exists():
+        from plan_dialogue import request_plan_reply
+        with service_call('chat'):
+            return request_plan_reply(question, history, SYSTEM, plan)
     web = (CONFIG / 'web-dialogue.enabled').exists()
     with service_call('web' if web else 'chat'):
         return _request_reply(question, history, web)

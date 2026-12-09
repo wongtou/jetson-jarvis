@@ -10,6 +10,8 @@ env
 web-bridge.json
 jetson-clash.env
 web-dialogue.enabled
+chatgpt-plan/
+chatgpt-plan.model
 /jetson-voice/models/stop-asr/model.int8.onnx
 /windows-debug/fixtures/
 /windows-debug/recordings/

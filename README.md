@@ -21,7 +21,8 @@
 | 想做什么 | 在哪里操作 |
 | --- | --- |
 | 更换语音 API 密钥 | 在 Jetson 上运行 `vi ~/.config/jetson-voice/env`，修改 `DASHSCOPE_API_KEY`。当前设备的完整路径是 `/home/jetson/.config/jetson-voice/env`。保存后运行 `systemctl --user restart jarvis.service`。 |
-| 登录或更换 ChatGPT 账号 | 进入 **Jetson 图形桌面**，在贾维斯专用的 Chrome 窗口打开 ChatGPT 并登录。可以用直连显示器，也可以用 NoMachine 操作同一个桌面。窗口没打开时，执行 `systemctl --user restart jarvis-web-browser.service jarvis-web-bridge.service`。 |
+| 授权 ChatGPT 套餐 | 按下文“使用官方 ChatGPT 套餐回答”在浏览器授权。在 ChatGPT 的“设置 → 用量”中管理贾维斯的额度。 |
+| 登录可选的网页后端 | 若使用旧版网页桥接，在 Jetson 桌面的贾维斯专用 Chrome 窗口登录。 |
 | 开始使用 | 短按扩展板 **KEY1**，或双击桌面的“贾维斯语音助手”。若开机后已经待命，再按 KEY1 会重播就绪提示。听到提示后说“贾维斯”。 |
 | 结束对话或关闭程序 | 说“先这样”会结束对话，下一次需要重新唤醒。短按 **KEY2** 或双击“关闭贾维斯”会停止监听，播完“贾维斯已下线”后退出。 |
 | 关闭整台 Jetson | 持续按住右侧 **T2（KEY2）** 满 **3 秒**，听到“Jetson 即将关机”就可以松手。播完后板子会正常关机。 |
@@ -151,6 +152,37 @@ for src in desktop/Jetson-Voice*.desktop; do
   chmod +x "$dest"
 done
 ```
+
+## 使用官方 ChatGPT 套餐回答
+
+本地部署的贾维斯可以使用 OpenAI 的 Sign in with ChatGPT。授权后，Jetson 把当前问题和本轮近期对话发到官方 Responses API。短回答提示、15 秒追问和本地结束口令照常使用。语音识别和朗读继续使用百炼。
+
+1. 若只消费 Plus 包含的额度，在 ChatGPT 的“设置 → 用量”中关闭“允许应用在套餐额度用完后使用额外点数”。账号没有此选项时，应用无法使用这些点数。额度用尽时贾维斯会报告错误。
+2. 在已经配置好语音环境的 Jetson 上执行以下命令。在 Jetson 浏览器打开终端显示的本机链接，选择个人 Plus 账号并同意共享套餐用量。通过 SSH 在 Windows 授权时，在 SSH 连接上转发同一端口，例如 `ssh -L 18455:127.0.0.1:18455 用户@板子地址`。
+
+```bash
+repo_dir="$PWD"  # 从仓库根目录开始
+cd ~/jetson-voice
+set -a
+. ~/.config/jetson-voice/jetson-clash.env
+set +a
+.venv/bin/python plan_auth.py
+```
+
+3. 授权后，用下列命令查看该账号可用的模型。用其中一个模型标识写入 `~/.config/jetson-voice/chatgpt-plan.model` 以选用套餐回答。先测试一次真实问答，再关闭旧的专用浏览器和桥接服务。
+
+```bash
+.venv/bin/python -c 'import requests; from plan_auth import access_token, RESOURCE; r = requests.get(RESOURCE + "/models", headers={"Authorization": "Bearer " + access_token()}, timeout=15); r.raise_for_status(); print([m["slug"] for m in r.json()["models"] if m.get("visibility") == "list"])'
+# 将下面的 MODEL 替换为上一步列出的模型标识
+printf '%s\n' MODEL > ~/.config/jetson-voice/chatgpt-plan.model
+install -m 644 "$repo_dir/systemd/optional/chatgpt-plan.conf" ~/.config/systemd/user/jarvis.service.d/
+systemctl --user daemon-reload
+systemctl --user restart jarvis.service
+# 实测通过后执行
+systemctl --user disable --now jarvis-web-activate.service jarvis-web-bridge.service jarvis-web-browser.service
+```
+
+套餐模式优先于网页桥接和百炼对话。授权失效、断网或达限时，当前回合结束，不会切换到按量计费的后端。授权凭据位于 Jetson 的私有目录 `~/.config/jetson-voice/chatgpt-plan/`。重新授权可再次运行 `plan_auth.py`。在 ChatGPT “设置 → 安全和登录”中可以撤销授权。[官方接入指南](https://developers.openai.com/siwc/token-sharing-open-source) · [套餐和点数设置](https://help.openai.com/en/articles/20001542-using-your-chatgpt-plan-in-other-apps-and-sites)
 
 ## 可选：使用登录后的 ChatGPT 网页对话
 
