@@ -1,6 +1,7 @@
 """Translate service failures to short, prerecorded prompts. No network I/O for playback."""
 
 from contextlib import contextmanager
+from concurrent.futures import CancelledError
 import errno
 import json
 import socket
@@ -102,7 +103,7 @@ def classify(stage, exc):
 def service_call(stage):
     try:
         yield
-    except ServiceFailure:
+    except (ServiceFailure, CancelledError):
         raise
     except Exception as exc:
         raise ServiceFailure(stage, classify(stage, exc)) from exc

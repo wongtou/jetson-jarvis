@@ -18,9 +18,11 @@ def failure(status, code):
     return ServiceFailure("chat", "service")
 
 
-def read_reply(events):
+def read_reply(events, checkpoint=None):
     parts = []
     for line in events:
+        if checkpoint:
+            checkpoint()
         if not line.startswith(b"data:"):
             continue
         data = line[5:].strip()
@@ -41,7 +43,7 @@ def read_reply(events):
     raise ServiceFailure("chat", "network")
 
 
-def request_plan_reply(question, history, instructions, model_file):
+def request_plan_reply(question, history, instructions, model_file, *, checkpoint=None):
     try:
         model = Path(model_file).read_text().strip()
     except FileNotFoundError as exc:
@@ -53,6 +55,8 @@ def request_plan_reply(question, history, instructions, model_file):
             "store": False, "stream": True}
     try:
         token = access_token()
+        if checkpoint:
+            checkpoint()
         def use_plan(request):
             # Explicit auth also prevents requests from substituting ~/.netrc credentials.
             request.headers["Authorization"] = "Bearer " + token
@@ -66,7 +70,7 @@ def request_plan_reply(question, history, instructions, model_file):
                 except (ValueError, AttributeError):
                     code = ""
                 raise failure(response.status_code, code)
-            return read_reply(response.iter_lines())
+            return read_reply(response.iter_lines(), checkpoint)
     except PlanAuthError as exc:
         raise ServiceFailure("chat", "access") from exc
     except requests.RequestException as exc:

@@ -93,6 +93,7 @@ def run_offline(*args):
         raise RuntimeError('cloud disabled in the physical wake test')
     jarvis.voice.transcribe = blocked
     jarvis.voice.synthesize = blocked
+    jarvis.voice.SpeechSession.synthesize = blocked
     jarvis.request_reply = blocked
     jarvis.run(*args)
 main(run=run_offline)

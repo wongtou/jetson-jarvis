@@ -4,7 +4,7 @@ import argparse
 import base64
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, ExitStack, suppress
 import fcntl
 import json
 import os
@@ -118,21 +118,44 @@ def transcribe(chunks):
         return wait_for(ws, 'conversation.item.input_audio_transcription.completed', timeout=60).get('transcript', '').strip()
 
 
-def synthesize(text):
-    settings = {'voice': TTS_VOICE, 'mode': 'commit', 'response_format': 'pcm', 'sample_rate': 24000}
-    audio = bytearray()
-    with cloud(TTS, settings) as ws:
-        send(ws, 'input_text_buffer.append', text=spoken_numbers(text))
-        send(ws, 'input_text_buffer.commit')
+class SpeechSession:
+    """One commit per segment, all on the same connection until it fails or closes."""
+    def __init__(self):
+        self.connections = ExitStack()
+        self.ws = None
+
+    def close(self):
+        self.connections.close()
+        self.ws = None
+
+    def synthesize(self, text, *, checkpoint=None):
+        if self.ws is None:
+            settings = {'voice': TTS_VOICE, 'mode': 'commit', 'response_format': 'pcm', 'sample_rate': 24000}
+            self.ws = self.connections.enter_context(cloud(TTS, settings))
+        if checkpoint:
+            checkpoint()
+        send(self.ws, 'input_text_buffer.append', text=spoken_numbers(text))
+        send(self.ws, 'input_text_buffer.commit')
+        audio = bytearray()
         deadline = time.monotonic() + 120
         while True:
-            event = receive(ws, deadline)
+            if checkpoint:
+                checkpoint()
+            event = receive(self.ws, deadline)
             if event['type'] == 'response.audio.delta':
                 audio.extend(base64.b64decode(event['delta'], validate=True))
             elif event['type'] == 'response.done':
                 if not audio or event.get('response', {}).get('status') not in (None, 'completed'):
                     raise RuntimeError('语音合成未完成或没有返回音频。')
                 return bytes(audio)
+
+
+def synthesize(text):
+    session = SpeechSession()
+    try:
+        return session.synthesize(text)
+    finally:
+        session.close()
 
 
 def frames(mic, wait, first_frame_timeout=None):

@@ -1,7 +1,7 @@
 """Offline keyword-gated Chinese voice assistant for the Jetson USB audio device."""
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
-from contextlib import closing
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from contextlib import closing, ExitStack
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -17,6 +17,7 @@ import sherpa_onnx
 import voice
 from jarvis_dialogue import request_reply
 from service_errors import ServiceFailure, service_call
+from spoken_reply import Conversation, FIRST_PAGE, NEXT_PAGE, wants_detail, wants_more
 
 ROOT = Path(__file__).resolve().parent
 RATE = 16000
@@ -36,7 +37,7 @@ def event(message):
     with LOG_LOCK:
         print(f"{time.strftime('%H:%M:%S')} {message}", flush=True)
 
-class EndConversation(Exception):
+class EndConversation(CancelledError):
     """The local stop command takes precedence over the current turn."""
 
 
@@ -111,7 +112,6 @@ class StopMonitor:
                             return
         except Exception as exc:
             event('本地结束监听异常：' + type(exc).__name__)
-            self.signal.set()
 
     def close(self):
         self.signal.set()
@@ -227,7 +227,7 @@ def conversation_input(mic, vad, keys, local_stop, deadline, signal=None, on_sta
     return 'timeout', None
 
 
-def ask_cloud(audio, history, show_text, signal):
+def recognize(audio, show_text, signal):
     check_stopped(signal)
     event('调用语音识别')
     chunks = queue.Queue()
@@ -244,36 +244,71 @@ def ask_cloud(audio, history, show_text, signal):
         raise ServiceFailure('asr', 'unclear')
     if show_text:
         event('问题：' + text)
-    question = {'role': 'user', 'content': text}
-    check_stopped(signal)
-    event('调用对话模型')
-    reply = request_reply(question, history)
-    if show_text:
-        event('回答：' + reply['content'])
-    check_stopped(signal)
-    event('调用语音合成')
-    with service_call('tts'):
-        pcm = voice.synthesize(reply['content'])
-    return question, reply, pcm
+    return text
 
 
-def answer(audio, history, output, worker, show_text, signal):
-    start = time.monotonic()
-    task = worker.submit(ask_cloud, audio, list(history), show_text, signal)
-    output('ack', signal=signal)
-    cues = deque([(3, 'pending'), (10, 'waiting')])
-    while not task.done():
+def synthesize_part(speech, part, signal):
+    for attempt in range(2):
         check_stopped(signal)
-        if cues and time.monotonic() - start >= cues[0][0]:
-            output(cues.popleft()[1], signal=signal)
         try:
-            task.result(timeout=.08)
-        except FutureTimeout:
-            continue
-    question, reply, pcm = task.result()
-    check_stopped(signal)
-    output('answer', pcm, signal)
-    history.extend((question, reply))
+            with service_call('tts'):
+                return speech.synthesize(part, checkpoint=lambda: check_stopped(signal))
+        except ServiceFailure as exc:
+            speech.close()
+            if attempt or exc.reason != 'network':
+                raise
+            event('语音合成连接中断，重试当前段')
+
+
+def answer(audio, conversation, output, worker, show_text, signal):
+    start = time.monotonic()
+    cues = deque([(3, 'pending'), (10, 'waiting')])
+    def await_result(task):
+        while not task.done():
+            check_stopped(signal)
+            if cues and time.monotonic() - start >= cues[0][0]:
+                output(cues.popleft()[1], signal=signal)
+            else:
+                signal.wait(.05)
+        check_stopped(signal)
+        return task.result()
+
+    task = worker.submit(recognize, audio, show_text, signal)
+    output('ack', signal=signal)
+    text = await_result(task)
+    if conversation.remaining and wants_more(text):
+        event('从上一段之后续播')
+        budget = None if wants_detail(text) or '全部' in text or '一口气' in text else NEXT_PAGE
+    else:
+        question = {'role': 'user', 'content': text}
+        event('调用对话模型')
+        reply = await_result(worker.submit(request_reply, question, list(conversation.history),
+                                           checkpoint=lambda: check_stopped(signal)))
+        if show_text:
+            event('回答：' + reply['content'])
+        conversation.begin_reply(question, reply)
+        budget = None if wants_detail(text) else FIRST_PAGE
+
+    parts = conversation.page(budget)
+    event(f'调用语音合成，本次播报 {len(parts)} 段')
+    speech = voice.SpeechSession()
+    task = worker.submit(synthesize_part, speech, parts[0], signal)
+    try:
+        for index, part in enumerate(parts):
+            pcm = await_result(task)
+            cues.clear()
+            if index + 1 < len(parts):
+                task = worker.submit(synthesize_part, speech, parts[index + 1], signal)
+            output('answer', pcm, signal)
+            conversation.played()
+            event(f'播完 {index + 1}/{len(parts)} 段，{len(part)} 字')
+            if index + 1 < len(parts):
+                cues.append((time.monotonic() - start + 3, 'pending'))
+    finally:
+        # Close on the single audio worker, after any in-flight synthesis.
+        worker.submit(speech.close)
+    if conversation.remaining:
+        output('more', signal=signal)
 
 
 def run(sink, show_text, on_start):
@@ -293,8 +328,8 @@ def run(sink, show_text, on_start):
 
     deadline = None
     monitor = None
-    history = deque(maxlen=12)
-    with ThreadPoolExecutor(max_workers=1) as worker:
+    conversation = Conversation()
+    with ExitStack() as session:
         while True:
             try:
                 action, pcm = conversation_input(
@@ -306,8 +341,11 @@ def run(sink, show_text, on_start):
                     continue
                 if action in ('wake', 'ask') and monitor is None:
                     monitor = StopMonitor(mic, stop_keys)
+                    worker = ThreadPoolExecutor(max_workers=1)
+                    session.callback(worker.shutdown, wait=False)
+                    session.callback(monitor.close)
                 if action == 'ask':
-                    answer(pcm, history, output, worker, show_text, monitor.signal)
+                    answer(pcm, conversation, output, worker, show_text, monitor.signal)
                     deadline = time.monotonic() + 15
                     event('续聊 15 秒')
                     continue
@@ -326,15 +364,30 @@ def run(sink, show_text, on_start):
                     action = 'service-error'
                     failure_prompts = exc.prompts()
                     event('本轮服务故障：' + str(exc))
+                    retry_prompt = None
+                    if exc.stage == 'tts' and exc.reason in ('network', 'service') and conversation.remaining:
+                        retry_prompt = 'more'
+                    elif exc.reason in ('network', 'web-timeout', 'unclear') and exc.stage in ('chat', 'web', 'asr'):
+                        retry_prompt = 'again'
+                    if retry_prompt:
+                        try:
+                            for prompt in (*failure_prompts, retry_prompt):
+                                output(prompt, signal=monitor.signal)
+                        except EndConversation:
+                            action = 'stop'
+                        else:
+                            deadline = time.monotonic() + 15
+                            event('故障提示播完，续聊 15 秒')
+                            continue
             except Exception as exc:
                 if monitor is None:
                     raise
                 action = 'error'
                 event('本轮未完成：' + type(exc).__name__)
             if monitor:
-                monitor.close()
+                session.close()
                 monitor = None
-            history.clear()
+            conversation = Conversation()
             deadline = None
             if action == 'stop':
                 event('本地结束')
