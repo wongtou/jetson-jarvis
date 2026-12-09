@@ -1,0 +1,14 @@
+[Unit]
+Description=Jarvis offline alarms and dated reminders
+Wants=pulseaudio.socket
+After=pulseaudio.socket
+
+[Service]
+ExecStart=%h/jetson-voice/.venv/bin/python -u %h/jetson-voice/local_alarm.py
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

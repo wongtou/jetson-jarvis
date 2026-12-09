@@ -37,8 +37,13 @@ def wait_for_local_proxy(frames, timeout=25):
 
 
 def feedback(sink):
+    from local_alarm import AlarmGate
+    gate = AlarmGate()
     def cue(name):
-        play(sink, (SOUNDS / ('startup-' + name + '.pcm')).read_bytes())
+        pcm = (SOUNDS / ('startup-' + name + '.pcm')).read_bytes()
+        while not play(sink, pcm, yield_to=gate.active):
+            while gate.active():
+                time.sleep(.08)
 
     def read_command(timeout):
         if select.select([sys.stdin.buffer], [], [], timeout)[0]:

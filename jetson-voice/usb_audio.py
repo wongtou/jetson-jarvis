@@ -1,5 +1,7 @@
 """USB device selection and PCM playback, available before speech models load."""
+import os
 import subprocess
+import time
 
 
 def pulse_device(kind, *, timeout=None):
@@ -36,7 +38,31 @@ def interrupt_devices(mic, sink):
     return source_name, sink_name
 
 
-def play(sink, pcm):
-    subprocess.run(['pacat', '--playback', '--raw', '--format=s16le', '--rate=24000', '--channels=1',
-                    '--device=' + sink, '--client-name=Jetson Voice', '--stream-name=Speech echo'],
-                   input=pcm, check=True, timeout=len(pcm) / 48000 + 10)
+def play(sink, pcm, *, yield_to=None):
+    cmd = ['pacat', '--playback', '--raw', '--format=s16le', '--rate=24000', '--channels=1',
+           '--device=' + sink, '--client-name=Jetson Voice', '--stream-name=Speech echo']
+    timeout = len(pcm) / 48000 + 10
+    if yield_to is None:
+        subprocess.run(cmd, input=pcm, check=True, timeout=timeout)
+        return True
+    if yield_to():
+        return False
+    with os.fdopen(os.memfd_create('jarvis-cue'), 'w+b') as data:
+        data.write(pcm)
+        data.seek(0)
+        with subprocess.Popen(cmd, stdin=data) as player:
+            deadline = time.monotonic()+timeout
+            try:
+                while player.poll() is None:
+                    if yield_to():
+                        return False
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('播报超时')
+                    time.sleep(.04)
+                if player.returncode:
+                    raise RuntimeError('播报失败')
+                return True
+            finally:
+                if player.poll() is None:
+                    player.kill()
+                    player.wait()

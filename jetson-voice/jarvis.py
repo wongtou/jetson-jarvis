@@ -21,6 +21,10 @@ from service_errors import ServiceFailure, service_call
 from spoken_reply import Conversation, FIRST_PAGE, NEXT_PAGE, wants_detail, wants_more
 from turn_status import LastTurn
 from usb_audio import interrupt_devices
+from local_alarm import AlarmDue, AlarmGate
+from local_agenda import local_pcm
+from local_notebook import buffered_frames, capture
+from organizer import Organizer, intent as organizer_intent
 
 ROOT = Path(__file__).resolve().parent
 RATE = 16000
@@ -28,6 +32,7 @@ STEP = voice.FRAME / RATE
 WAKE, ADMIN, STOP = '贾维斯', '奥特曼', '先这样'
 LOG_LOCK = Lock()
 desktop_ready_requested = False
+alarm_gate = None
 
 
 def request_desktop_ready(signum, frame):
@@ -45,6 +50,8 @@ class EndConversation(CancelledError):
 
 
 def check_stopped(signal):
+    if alarm_gate is not None and alarm_gate.active():
+        raise AlarmDue()
     if signal is not None and signal.is_set():
         raise EndConversation()
 
@@ -70,12 +77,12 @@ def stop_text(text):
 
 
 class Keywords:
-    def __init__(self, stop_only=False):
+    def __init__(self, stop_only=False, filename=None):
         folder = ROOT / 'models/kws'
         self.engine = sherpa_onnx.KeywordSpotter(
             tokens=str(folder / 'tokens.txt'), encoder=str(folder / 'encoder.onnx'),
             decoder=str(folder / 'decoder.onnx'), joiner=str(folder / 'joiner.onnx'),
-            keywords_file=str(folder / ('stop.txt' if stop_only else 'keywords.txt')), keywords_score=1.5,
+            keywords_file=str(folder / (filename or ('stop.txt' if stop_only else 'keywords.txt'))), keywords_score=1.5,
             keywords_threshold=0.22 if stop_only else 0.25, num_trailing_blanks=1, num_threads=1)
 
     def first(self, pcm):
@@ -187,9 +194,11 @@ class StopMonitor:
 def play_until_stopped(sink, pcm, signal, *, allow_button=False):
     global desktop_ready_requested
     check_stopped(signal)
-    if signal is None:
+    if signal is None and alarm_gate is None:
         voice.play(sink, pcm)
         return
+    if signal is None:
+        signal = Event()
     cmd = ['pacat', '--playback', '--raw', '--format=s16le', '--rate=24000',
            '--channels=1', '--latency-msec=60', '--device=' + sink, '--client-name=Jarvis']
     with os.fdopen(os.memfd_create('jarvis-playback'), 'w+b') as source:
@@ -199,6 +208,7 @@ def play_until_stopped(sink, pcm, signal, *, allow_button=False):
             deadline = time.monotonic() + len(pcm) / 48000 + 10
             try:
                 while proc.poll() is None:
+                    check_stopped(signal)
                     if allow_button and desktop_ready_requested:
                         desktop_ready_requested = False
                         signal.set()
@@ -269,10 +279,18 @@ def utterances(mic, vad, deadline, signal=None, on_start=None):
 
 
 def conversation_input(mic, vad, keys, local_commands, deadline, signal=None, on_start=None,
-                       *, has_remainder=False, settings_mode=False):
+                       *, has_remainder=False, settings_mode=False, notebook=False):
     active = deadline is not None
     with closing(utterances(mic, vad, deadline, signal, on_start)) as segments:
         for utterance in segments:
+            if notebook:
+                check_stopped(signal)
+                command = local_commands.transcribe(utterance.pcm)
+                if interrupt_text(command):
+                    return 'stop', None
+                if has_remainder and wants_more(command):
+                    return 'resume', command
+                return 'ask', utterance.pcm
             keyword, end = keys.first(utterance.pcm)
             local_text = None
             # A standalone three-syllable wake word is sometimes too short for KWS.
@@ -283,7 +301,7 @@ def conversation_input(mic, vad, keys, local_commands, deadline, signal=None, on
                     command = local_text[match.end():].strip()
                     if not command:
                         return 'admin-wake', None
-                    if voice_admin.local_query(command) or re.search(r'设置|音量|声音|模型|思考|回答|调[大小高低]', command):
+                    if organizer_intent(command) or voice_admin.local_query(command) or re.search(r'设置|音量|声音|模型|思考|回答|调[大小高低]', command):
                         return 'admin-command', command
             if keyword == STOP:
                 if active:
@@ -373,7 +391,7 @@ def answer(audio, conversation, output, worker, show_text, signal, *, progress=l
     question = {'role': 'user', 'content': text}
     event('调用对话模型')
     progress('chat')
-    task = worker.submit(request_reply, question, list(conversation.history),
+    task = worker.submit(getattr(conversation, 'reply', request_reply), question, list(conversation.history),
                          checkpoint=lambda: check_stopped(signal))
     reply = await_stage(task, output, signal, waiting_for_model=True)
     if show_text:
@@ -442,7 +460,10 @@ def admin_turn(text, topic, sink, worker, signal, output, feedback):
 
 
 def run(sink, show_text, on_start):
-    global desktop_ready_requested
+    global desktop_ready_requested, alarm_gate
+    alarm_gate = AlarmGate()
+    organizer = Organizer()
+    archive_keys = None
     process_signals.signal(process_signals.SIGUSR1, request_desktop_ready)
     mic = voice.pulse_device('sources')
     subprocess.run(['pactl', 'set-source-mute', mic, '0'], check=True)
@@ -459,7 +480,10 @@ def run(sink, show_text, on_start):
     admin_sounds = {p.stem: p.read_bytes() for p in (ROOT / 'sounds/admin').glob('*.pcm')}
 
     def output(name, pcm=None, signal=None):
-        check_stopped(signal)
+        if signal is None and alarm_gate.active():
+            return
+        if signal is not None:
+            check_stopped(signal)
         event('播放 ' + name)
         spoken = compact_text(conversation.remaining[0]) if name == 'answer' else ''
         if spoken:
@@ -467,6 +491,9 @@ def run(sink, show_text, on_start):
         try:
             play_until_stopped(playback_sink, sounds[name] if pcm is None else pcm, signal,
                                allow_button=(name == 'answer'))
+        except AlarmDue:
+            if signal is not None:
+                raise
         except (OSError, RuntimeError, subprocess.SubprocessError):
             last_turn.finish('audio')
             raise
@@ -478,6 +505,32 @@ def run(sink, show_text, on_start):
     def settings_feedback(names, signal):
         pcm = b''.join(admin_sounds[name] if name in admin_sounds else sounds[name] for name in names)
         output('设置反馈', pcm, signal)
+
+    def say(text):
+        output('本地设置', local_pcm(text), monitor.signal if monitor else None)
+
+    def capture_entry(kind, initial=''):
+        nonlocal archive_keys, monitor
+        if archive_keys is None:
+            archive_keys = Keywords(filename='archive.txt')
+        capture_vad = voice.VoiceActivity()
+        say(('开始离线录音。' if kind=='audio' else '开始口述笔记。')+'结束时请单独说，星河归档。')
+        session.close()
+        monitor = None
+        try:
+            source = buffered_frames(voice.frames(mic,0),alarm_gate.active)
+            capture(organizer.store,kind,source,capture_vad,
+                    local_commands,archive_keys,alarm_gate.active,initial=initial)
+        except (OSError,ValueError,RuntimeError) as exc:
+            event('记录中断：'+type(exc).__name__)
+            say('记录中断。已经写入的内容留在本机。')
+            return
+        say('录音已保存。' if kind=='audio' else '笔记已保存。')
+
+    def ready_once(stream):
+        nonlocal on_start
+        callback,on_start=on_start,None
+        callback(stream)
 
     deadline = None
     monitor = None
@@ -493,7 +546,8 @@ def run(sink, show_text, on_start):
                     monitor.busy.clear()
                 action, value = conversation_input(
                     mic, vad, keys, local_commands, deadline, monitor.signal if monitor else None,
-                    on_start, has_remainder=bool(conversation.remaining), settings_mode=settings_mode)
+                    ready_once if on_start else None, has_remainder=bool(conversation.remaining),
+                    settings_mode=settings_mode, notebook=organizer.notes is not None)
                 on_start = None
                 if action == 'desktop-ready':
                     desktop_ready_requested = False
@@ -513,14 +567,31 @@ def run(sink, show_text, on_start):
                         settings_topic = None
                     settings_mode = True
                     if action == 'admin-wake':
+                        organizer.pending = None
                         settings_feedback(['ready'], monitor.signal)
                     else:
+                        turn_signal = monitor.signal
+                        def wait_local(job):
+                            return await_stage(worker.submit(job),output,turn_signal)
+                        handled = organizer.do(value,say,wait_local,capture_entry,local_commands,
+                                               voice.VoiceActivity,lambda signal=turn_signal: check_stopped(signal))
+                        if organizer.notes is not None:
+                            conversation = organizer.notes
+                            deadline = float('inf')
+                            continue
+                        if handled:
+                            settings_topic = None
+                            deadline = time.monotonic()+20
+                            continue
                         settings_topic = admin_turn(value, settings_topic, sink, worker,
                                                     monitor.signal, output, settings_feedback)
                     deadline = time.monotonic() + 20
                     event('设置入口等待 20 秒')
                     continue
+                if action in ('ask','wake') and organizer.notes is None and organizer.memory is not None:
+                    conversation = organizer.memory
                 if action in ('ask', 'wake'):
+                    organizer.pending = None
                     settings_mode = False
                     settings_topic = None
                 if action in ('ask', 'resume'):
@@ -532,8 +603,8 @@ def run(sink, show_text, on_start):
                         answer(value, conversation, output, worker, show_text, monitor.signal,
                                progress=last_turn.progress)
                     last_turn.finish('ok')
-                    deadline = time.monotonic() + 15
-                    event('续聊 15 秒')
+                    deadline = float('inf') if organizer.notes is not None else time.monotonic() + 15
+                    event('笔记问答待命' if organizer.notes is not None else '续聊 15 秒')
                     continue
                 if action == 'wake':
                     waiting_for_question = True
@@ -542,6 +613,8 @@ def run(sink, show_text, on_start):
                     deadline = time.monotonic() + 5
                     event('等待问题 5 秒')
                     continue
+            except AlarmDue:
+                action = 'alarm'
             except EndConversation:
                 last_turn.finish('stopped')
                 action = 'stop'
@@ -563,10 +636,12 @@ def run(sink, show_text, on_start):
                         try:
                             for prompt in (*failure_prompts, retry_prompt):
                                 output(prompt, signal=monitor.signal)
+                        except AlarmDue:
+                            action = 'alarm'
                         except EndConversation:
                             action = 'stop'
                         else:
-                            deadline = time.monotonic() + 15
+                            deadline = float('inf') if organizer.notes is not None else time.monotonic() + 15
                             event('故障提示播完，续聊 15 秒')
                             continue
             except Exception as exc:
@@ -575,12 +650,29 @@ def run(sink, show_text, on_start):
                     raise
                 action = 'error'
                 event('本轮未完成：' + type(exc).__name__)
+            if organizer.notes is not None and action in ('service-error','error'):
+                for prompt in failure_prompts if action=='service-error' else ['error']:
+                    output(prompt)
+                deadline=float('inf')
+                continue
             if action == 'timeout' and waiting_for_question:
                 last_turn.save('timeout')
             waiting_for_question = False
             if monitor:
                 session.close()
                 monitor = None
+            if action=='alarm':
+                while alarm_gate.active():
+                    time.sleep(.05)
+                conversation.remaining.clear()
+                if organizer.notes is not None:
+                    monitor = StopMonitor(stop_mic,stop_keys,local_commands)
+                    worker = ThreadPoolExecutor(max_workers=1)
+                    session.callback(worker.shutdown,wait=False)
+                    session.callback(monitor.close)
+                    deadline=float('inf')
+                    continue
+            organizer.leave()
             conversation = Conversation()
             settings_mode = False
             settings_topic = None

@@ -60,6 +60,26 @@ aliyun bssopenapi QueryAccountBalance --region cn-qingdao --profile jarvis-billi
 
 仅需查询余额时，可以给专用 RAM 身份授予 `bss:DescribeAcccount`。首次使用 OAuth 的账号可能需要管理员启用官方 CLI 应用并分配使用身份。人在 Windows 时，可以在自己的 SSH 终端给登录命令加 `--no-browser`，按照提示在浏览器授权，将回调地址粘回自己的终端。
 
+### 用声音管理提醒、记忆和笔记
+
+叫一声 **“奥特曼”**，听到“设置已打开”后再说下面的命令。
+
+| 想做什么 | 可以这样说 | 会发生什么 |
+| --- | --- | --- |
+| 查网络 | “查一下网络状态” | 播报当前 Wi-Fi 名称、无线网卡的 IP 和互联网实测结果。没有连 Wi-Fi 时会报告当前默认线路的地址。 |
+| 倒计时 | “半个小时之后提醒我关烤箱” | 先读回时长和事项。说“确认”后开始计时，也可以说“取消”。 |
+| 指定日期和时间 | “明天下午三点半提醒我开会”“十二月二十五号上午九点提醒我打电话” | 按 Jetson 的本地时间保存一次性提醒。只说几点时取下次该时刻，先听读回的日期和二十四小时制时间，再确认。 |
+| 检查或取消 | “查看提醒”“取消下一个提醒”“取消刚设的闹钟” | 可以听到待办数量和最近一条。取消前会读出具体事项，请再确认。 |
+| 跨唤醒记住聊天 | “打开长记忆”“关闭长记忆” | 打开后再叫“贾维斯”，例如告诉它“接下来你是我的英语老师”。停顿、说“先这样”或进入设置，都保留普通对话的历史。关闭开关或重启贾维斯会清空这段内存。 |
+| 连续口述笔记 | “开始口述笔记” | 听完提示再讲，中间可以停顿。板上分段识别中文、写入文字并保留时间。结束时停顿一下，单独说 **“星河归档”**。 |
+| 连续查笔记 | “查询记事本” | 随后可以直接提问。首次提问时把当时全部文字笔记作为资料交给已授权的 ChatGPT，后面可以连续追问，没有十五秒超时。说 **“先这样”** 同时退出问答和设置。再次进入会读取最新笔记。 |
+| 离线录音 | “开始录音” → “确认开始” | 听到开始提示后录制带时间的 WAV。停顿时继续录音；单独说 **“星河归档”** 保存。同一次录音超过三十分钟会自动接着写下一份 WAV。 |
+| 将录音转成笔记 | “录音解析” | 用板上的中文模型逐段转写尚未解析的录音，按原录制时间进入同一个记事本。保留原音频；再次运行会接着处理未完成部分。断网也能转写。 |
+
+提醒服务独立于语音助手。到点后先停止普通问答或朗读，再响铃并读出事项。正在记录的笔记和录音会暂停收音，提醒播完自动接着录，提醒内容不会混进记录。笔记问答可以在提醒后继续提问。关闭语音助手仍然可以响铃；整机关机期间到期的提醒会在下次开机、用户服务和音箱可用后补播。若设备在响铃时掉电，该提醒可能补播一次。
+
+数据默认位于 `~/.local/share/jetson-jarvis/`。私有数据库 `organizer.sqlite3` 保存提醒、笔记文字和录制时间，每次记录对应一个以日期和时间开头的子目录。长记忆只存在贾维斯进程的内存里，笔记问答使用独立上下文。笔记或历史超过单次模型上下文预算时，程序按块读取全部材料，再依据当前问题汇总；这种提取可能遗漏细节。只有主动进入笔记问答并提问时，笔记才会发送给 ChatGPT。录音、转写和提醒播报平时无需云端；本地播报使用中文男声 eSpeak NG。
+
 ## 已装好的设备：改密钥、登录、启停
 
 | 想做什么 | 在哪里操作 |
@@ -97,7 +117,7 @@ aliyun bssopenapi QueryAccountBalance --region cn-qingdao --profile jarvis-billi
 ```bash
 sudo apt update
 sudo apt install git ca-certificates curl python3.10-venv pulseaudio-utils gpiod \
-  netcat-openbsd libnotify-bin xdg-user-dirs gnome-terminal nano
+  netcat-openbsd libnotify-bin xdg-user-dirs gnome-terminal nano espeak-ng iw iproute2
 git clone https://github.com/wongtou/jetson-jarvis.git
 cd jetson-jarvis
 ```
@@ -119,7 +139,7 @@ mkdir -p "$HOME/jetson-voice" "$HOME/.config/systemd/user/jarvis.service.d"
 cp -a jetson-voice/. "$HOME/jetson-voice/"
 python3.10 -m venv --system-site-packages "$HOME/jetson-voice/.venv"
 "$HOME/jetson-voice/.venv/bin/python" -m pip install -r requirements-voice.txt
-cp systemd/jarvis.service systemd/jarvis-buttons.service "$HOME/.config/systemd/user/"
+cp systemd/jarvis.service systemd/jarvis-buttons.service systemd/jarvis-reminders.service "$HOME/.config/systemd/user/"
 cp systemd/jarvis.service.d/*.conf "$HOME/.config/systemd/user/jarvis.service.d/"
 ```
 
@@ -169,6 +189,7 @@ systemctl --user enable --now mihomo-update.timer
 
 ```bash
 systemctl --user daemon-reload
+systemctl --user enable --now jarvis-reminders.service
 systemctl --user start jarvis.service
 systemctl --user status jarvis.service --no-pager
 ```
