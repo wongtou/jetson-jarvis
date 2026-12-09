@@ -142,21 +142,25 @@ export DASHSCOPE_API_KEY='在这里填入自己的百炼密钥'
 ```
 
 - **直接访问百炼**：在 `~/.config/jetson-voice/jetson-clash.env` 中将 `http_proxy=`、`https_proxy=` 的值留空，保留 `no_proxy`；服务会读取这个文件。
-- **使用原板的联网方案**：在 Jetson 安装 Clash Verge Rev 的 **Linux ARM64 Debian 包**，导入自己的订阅并启动代理。配置文件的两项代理地址默认为 `http://127.0.0.1:7897`，`no_proxy` 覆盖本机。用 `nc -zv 127.0.0.1 7897` 检查端口。下文的网页启动脚本会等待这个本机代理端口；只装基础语音助手时可选直连。[Clash Verge Rev 发布页](https://github.com/clash-verge-rev/clash-verge-rev/releases)
+- **使用原板的无桌面代理**：Mihomo 作为独立的 systemd 用户服务运行。贾维斯沿用 `http://127.0.0.1:7897`。开启 lingering 后，Linux 开机会启动用户服务，SSH、语音及模型请求均可在没有图形会话时使用代理。[Mihomo 服务文档](https://wiki.metacubex.one/en/startup/service/)
 
-原板使用 Clash Verge Rev 2.5.10。要安装同版，在 Jetson 执行下面两行，然后从应用菜单打开 Clash Verge，在“订阅”页导入自己的订阅链接、选中配置，并在“设置”核对混合端口。
+在新设备上，先将 ARM64 Mihomo 程序安装到 `~/.local/bin/mihomo` 并设为可执行。装过 Clash Verge Rev 的设备也可以从 `/usr/bin/verge-mihomo` 复制现有内核。创建权限为 `700` 的目录 `~/.config/mihomo/`，将自己的完整 Clash YAML 保存为该目录中权限为 `600` 的 `config.yaml`，按配置需要放入地理数据库或本地规则。将 `mixed-port` 设置为贾维斯使用的端口，并确认端口已释放。
 
 ```bash
-curl -fL https://github.com/clash-verge-rev/clash-verge-rev/releases/download/v2.5.10/Clash.Verge_2.5.10_arm64.deb -o /tmp/jarvis-clash-arm64.deb
-sudo apt install /tmp/jarvis-clash-arm64.deb
+install -d "$HOME/.config/systemd/user" "$HOME/jetson-voice"
+install -m 644 jetson-voice/wait-proxy-clock.sh jetson-voice/update_mihomo.py "$HOME/jetson-voice/"
+install -m 644 systemd/mihomo.service systemd/mihomo-update.{timer,service} "$HOME/.config/systemd/user/"
+sudo loginctl enable-linger "$USER"
+systemctl --user daemon-reload
+systemctl --user enable --now mihomo.service
 ```
 
-如果 Jetson 断电后时钟会回到 1970 年，先在 Clash Verge 中开启“开机自启”，再在 Jetson 用户的终端运行下面的命令。它只替换这一项桌面自启命令，保留订阅和节点设置。时钟过早时，启动脚本会等系统校时后再打开 Clash。
+原板的完整 YAML 订阅每天自动刷新。要启用同样的更新方式，在权限为 `600` 的 `~/.config/mihomo/subscription.url` 中填入 HTTPS 订阅地址，在 `config.yaml` 中将 `external-controller-unix` 设为该目录下 `control.sock` 的绝对路径。更新器依赖系统 Python 的 `python3-yaml` 包。它保留本机端口和监听设置，通过内核校验后热加载新的节点、策略组和规则。更新失败会在半小时后重试。
 
 ```bash
-entry="$HOME/.config/autostart/Clash Verge.desktop"
-sed -i "s|^Exec=/usr/bin/clash-verge[[:space:]]*$|Exec=/bin/sh \"$HOME/jetson-voice/start-clash.sh\"|" "$entry"
-grep '^Exec=' "$entry"
+systemctl --user restart mihomo.service
+systemctl --user start mihomo-update.service
+systemctl --user enable --now mihomo-update.timer
 ```
 
 配置本机代理后，贾维斯会在就绪播报前检查代理端口，最多等待 25 秒。端口仍未打开时会播报语音识别网络异常，保留离线唤醒。代理恢复后可以直接再次提问。
@@ -296,7 +300,7 @@ test -f "$HOME/.config/jetson-voice/web-dialogue.enabled" && echo '已启用网�
 
 ### 开机后免输桌面密钥环密码（可选）
 
-如果 Clash 随 GNOME 桌面启动，停在 Ubuntu 登录界面时，本机代理可能还没有监听。需要通电后直接对话的设备，可以在 Ubuntu 的“设置 → 用户”里为运行贾维斯的账户启用自动登录。能接触设备的人也能进入这个桌面。
+官方 ChatGPT 套餐对话和上述 Mihomo 服务都能脱离图形会话。以下密钥环设置适用于需要 Chrome 的可选网页后端。
 
 默认的 Chrome 配置继续使用系统密钥环。要给贾维斯单独使用免解锁的配置，先停掉 `jarvis-web-bridge.service` 和 `jarvis-web-browser.service`（用 `systemctl --user stop`），将 `~/.config/jetson-voice/web-bridge.json` 的 `user_data_dir` 改成当前用户主目录下 `.local/share/jarvis-web/chrome-unattended` 的**绝对路径**。用 `systemctl --user edit jarvis-web-browser.service` 添加以下两行。
 

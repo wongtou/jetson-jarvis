@@ -1,0 +1,17 @@
+[Unit]
+Description=Mihomo local proxy
+StartLimitIntervalSec=0
+
+[Service]
+ExecStartPre=/bin/sh %h/jetson-voice/wait-proxy-clock.sh
+ExecStart=%h/.local/bin/mihomo -d %h/.config/mihomo
+Restart=always
+RestartSec=3
+TimeoutStartSec=infinity
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+UnsetEnvironment=DISPLAY WAYLAND_DISPLAY XAUTHORITY http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
+
+[Install]
+WantedBy=default.target

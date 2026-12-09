@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the Mihomo subscription daily
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target

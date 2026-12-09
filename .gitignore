@@ -9,6 +9,7 @@ diagnostics/
 env
 web-bridge.json
 jetson-clash.env
+subscription.url
 web-dialogue.enabled
 chatgpt-plan/
 chatgpt-plan.model
