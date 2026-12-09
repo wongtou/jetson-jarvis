@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 from threading import Event
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'jetson-voice'))
 from service_errors import ServiceFailure
@@ -68,6 +68,40 @@ class PlaybackTests(unittest.TestCase):
         self.assertEqual(self.model.call_count, 1)
         self.assertEqual(''.join(self.spoken), self.text)
         self.assertEqual(len(self.conversation.history), 2)
+
+    def test_offline_resume_requires_a_cached_reply_and_a_whole_command(self):
+        keys = Mock()
+        keys.first.return_value = ('', 0)
+        local = Mock()
+        audio = b'fixture'
+        for transcript, pending, expected in [
+                ('继续。', True, ('resume', '继续。')),
+                ('全部讲完', True, ('resume', '全部讲完')),
+                ('继续开着灯会耗多少电？', True, ('ask', audio)),
+                ('继续。', False, ('ask', audio)),
+                ('先这样', True, ('stop', None))]:
+            local.transcribe.return_value = transcript
+            frames = (u for u in [self.jarvis.Utterance(audio, 1.0)])
+            with patch.object(self.jarvis, 'utterances', return_value=frames):
+                result = self.jarvis.conversation_input(None, None, keys, local, 10,
+                                                        has_remainder=pending)
+            self.assertEqual(result, expected)
+        self.conversation.begin_reply({'role': 'user', 'content': '问'}, self.model.return_value)
+        self.jarvis.resume_reply('全部讲完', self.conversation, self.output, self.worker,
+                                 self.signal, local=True)
+        self.recognize.assert_not_called()
+        self.model.assert_not_called()
+        self.assertEqual(''.join(self.spoken), self.text)
+        self.assertEqual(self.cues, ['ack'])
+
+    def test_spoken_wait_message_only_when_actually_waiting_for_model(self):
+        for model, expected in [(False, ['pending']), (True, ['pending', 'waiting'])]:
+            self.cues.clear()
+            task = Mock()
+            task.done.side_effect = [False, False, True]
+            with patch.object(self.jarvis.time, 'monotonic', side_effect=[0, 3, 11]):
+                self.jarvis.await_stage(task, self.output, self.signal, waiting_for_model=model)
+            self.assertEqual(self.cues, expected)
 
     def test_failed_segment_resumes_without_replaying_completed_audio(self):
         self.recognize.return_value = '请详细讲讲。'

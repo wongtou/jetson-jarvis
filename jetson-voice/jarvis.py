@@ -75,18 +75,18 @@ class Keywords:
         return '', 0.0
 
 
-class LocalStop:
+class LocalCommands:
     def __init__(self):
         folder = ROOT / 'models/stop-asr'
         self.asr = sherpa_onnx.OfflineRecognizer.from_paraformer(
             tokens=str(folder / 'tokens.txt'), paraformer=str(folder / 'model.int8.onnx'),
             num_threads=2)
 
-    def heard(self, pcm):
+    def transcribe(self, pcm):
         stream = self.asr.create_stream()
         stream.accept_waveform(RATE, np.frombuffer(pcm, '<i2').astype('float32') / 32768)
         self.asr.decode_stream(stream)
-        return stop_text(stream.result.text)
+        return stream.result.text
 
 
 class StopMonitor:
@@ -199,7 +199,8 @@ def utterances(mic, vad, deadline, signal=None, on_start=None):
             vad.reset()
 
 
-def conversation_input(mic, vad, keys, local_stop, deadline, signal=None, on_start=None):
+def conversation_input(mic, vad, keys, local_commands, deadline, signal=None, on_start=None,
+                       *, has_remainder=False):
     active = deadline is not None
     with closing(utterances(mic, vad, deadline, signal, on_start)) as segments:
         for utterance in segments:
@@ -212,16 +213,20 @@ def conversation_input(mic, vad, keys, local_stop, deadline, signal=None, on_sta
                 if utterance.speech_end - end < 0.40:
                     return 'wake', None
                 # Start near the last wake syllable so a joined question is not clipped.
-                tail = utterance.pcm[int((end + .08) * RATE) * 2:]
-                if keys.first(tail)[0] == STOP or local_stop.heard(tail):
+                pcm = utterance.pcm[int((end + .08) * RATE) * 2:]
+                if keys.first(pcm)[0] == STOP:
                     return 'stop', None
-                check_stopped(signal)
-                return 'ask', tail
-            if active:
-                if local_stop.heard(utterance.pcm):
-                    return 'stop', None
-                check_stopped(signal)
-                return 'ask', utterance.pcm
+            elif active:
+                pcm = utterance.pcm
+            else:
+                continue
+            text = local_commands.transcribe(pcm)
+            check_stopped(signal)
+            if stop_text(text):
+                return 'stop', None
+            if has_remainder and wants_more(text):
+                return 'resume', text
+            return 'ask', pcm
     if not active and desktop_ready_requested:
         return 'desktop-ready', None
     return 'timeout', None
@@ -260,50 +265,60 @@ def synthesize_part(speech, part, signal):
             event('语音合成连接中断，重试当前段')
 
 
-def answer(audio, conversation, output, worker, show_text, signal):
+def await_stage(task, output, signal, *, waiting_for_model=False):
     start = time.monotonic()
-    cues = deque([(3, 'pending'), (10, 'waiting')])
-    def await_result(task):
-        while not task.done():
-            check_stopped(signal)
-            if cues and time.monotonic() - start >= cues[0][0]:
-                output(cues.popleft()[1], signal=signal)
-            else:
-                signal.wait(.05)
+    cues = deque([(3, 'pending')])
+    if waiting_for_model:
+        cues.append((10, 'waiting'))
+    while not task.done():
         check_stopped(signal)
-        return task.result()
+        if cues and time.monotonic() - start >= cues[0][0]:
+            output(cues.popleft()[1], signal=signal)
+        else:
+            signal.wait(.05)
+    check_stopped(signal)
+    return task.result()
 
+
+def answer(audio, conversation, output, worker, show_text, signal):
     task = worker.submit(recognize, audio, show_text, signal)
     output('ack', signal=signal)
-    text = await_result(task)
+    text = await_stage(task, output, signal)
     if conversation.remaining and wants_more(text):
-        event('从上一段之后续播')
-        budget = None if wants_detail(text) or '全部' in text or '一口气' in text else NEXT_PAGE
-    else:
-        question = {'role': 'user', 'content': text}
-        event('调用对话模型')
-        reply = await_result(worker.submit(request_reply, question, list(conversation.history),
-                                           checkpoint=lambda: check_stopped(signal)))
-        if show_text:
-            event('回答：' + reply['content'])
-        conversation.begin_reply(question, reply)
-        budget = None if wants_detail(text) else FIRST_PAGE
+        resume_reply(text, conversation, output, worker, signal, local=False)
+        return
+    question = {'role': 'user', 'content': text}
+    event('调用对话模型')
+    task = worker.submit(request_reply, question, list(conversation.history),
+                         checkpoint=lambda: check_stopped(signal))
+    reply = await_stage(task, output, signal, waiting_for_model=True)
+    if show_text:
+        event('回答：' + reply['content'])
+    conversation.begin_reply(question, reply)
+    play_page(conversation, None if wants_detail(text) else FIRST_PAGE, output, worker, signal)
 
+
+def resume_reply(text, conversation, output, worker, signal, *, local):
+    event('从上一段之后续播：' + ('本地识别' if local else '云端识别'))
+    budget = None if wants_detail(text) or '全部' in text or '一口气' in text else NEXT_PAGE
+    play_page(conversation, budget, output, worker, signal, acknowledge=local)
+
+
+def play_page(conversation, budget, output, worker, signal, *, acknowledge=False):
     parts = conversation.page(budget)
     event(f'调用语音合成，本次播报 {len(parts)} 段')
     speech = voice.SpeechSession()
     task = worker.submit(synthesize_part, speech, parts[0], signal)
     try:
+        if acknowledge:
+            output('ack', signal=signal)
         for index, part in enumerate(parts):
-            pcm = await_result(task)
-            cues.clear()
+            pcm = await_stage(task, output, signal)
             if index + 1 < len(parts):
                 task = worker.submit(synthesize_part, speech, parts[index + 1], signal)
             output('answer', pcm, signal)
             conversation.played()
             event(f'播完 {index + 1}/{len(parts)} 段，{len(part)} 字')
-            if index + 1 < len(parts):
-                cues.append((time.monotonic() - start + 3, 'pending'))
     finally:
         # Close on the single audio worker, after any in-flight synthesis.
         worker.submit(speech.close)
@@ -317,7 +332,7 @@ def run(sink, show_text, on_start):
     mic = voice.pulse_device('sources')
     subprocess.run(['pactl', 'set-source-mute', mic, '0'], check=True)
     vad, keys = voice.VoiceActivity(), Keywords()
-    stop_keys, local_stop = Keywords(stop_only=True), LocalStop()
+    stop_keys, local_commands = Keywords(stop_only=True), LocalCommands()
     sounds = {p.stem: p.read_bytes() for p in (ROOT / 'sounds').glob('*.pcm')
               if not p.name.startswith('startup-')}
 
@@ -332,8 +347,9 @@ def run(sink, show_text, on_start):
     with ExitStack() as session:
         while True:
             try:
-                action, pcm = conversation_input(
-                    mic, vad, keys, local_stop, deadline, monitor.signal if monitor else None, on_start)
+                action, value = conversation_input(
+                    mic, vad, keys, local_commands, deadline, monitor.signal if monitor else None,
+                    on_start, has_remainder=bool(conversation.remaining))
                 on_start = None
                 if action == 'desktop-ready':
                     desktop_ready_requested = False
@@ -344,8 +360,11 @@ def run(sink, show_text, on_start):
                     worker = ThreadPoolExecutor(max_workers=1)
                     session.callback(worker.shutdown, wait=False)
                     session.callback(monitor.close)
-                if action == 'ask':
-                    answer(pcm, conversation, output, worker, show_text, monitor.signal)
+                if action in ('ask', 'resume'):
+                    if action == 'resume':
+                        resume_reply(value, conversation, output, worker, monitor.signal, local=True)
+                    else:
+                        answer(value, conversation, output, worker, show_text, monitor.signal)
                     deadline = time.monotonic() + 15
                     event('续聊 15 秒')
                     continue
