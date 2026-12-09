@@ -12,6 +12,30 @@ def pulse_device(kind, *, timeout=None):
     return matches[0]
 
 
+def interrupt_devices(mic, sink):
+    """Pair a cleaned microphone with the exact playback reference used by Jarvis."""
+    source_name, sink_name = 'jarvis_aec_mic', 'jarvis_aec_out'
+    args = [f'source_master={mic}', f'sink_master={sink}', f'source_name={source_name}',
+            f'sink_name={sink_name}', 'aec_method=speex', 'rate=32000', 'channels=1',
+            'aec_args="agc=0 denoise=0 echo_suppress=1 echo_suppress_attenuation=-40 '
+            'echo_suppress_attenuation_active=-12 filter_size_ms=200"']
+
+    def pactl(*params):
+        return subprocess.check_output(['pactl', *params], text=True, timeout=5).strip()
+
+    for row in pactl('list', 'short', 'modules').splitlines():
+        fields = row.split('\t')
+        if len(fields) >= 3 and fields[1] == 'module-echo-cancel' and all(
+                arg in fields[2].split() for arg in args[:4]):
+            return source_name, sink_name
+    defaults = {kind: pactl('get-default-' + kind) for kind in ('sink', 'source')}
+    pactl('load-module', 'module-echo-cancel', *args)
+    for kind, virtual in (('sink', sink_name), ('source', source_name)):
+        if pactl('get-default-' + kind) == virtual and defaults[kind] != virtual:
+            pactl('set-default-' + kind, defaults[kind])
+    return source_name, sink_name
+
+
 def play(sink, pcm):
     subprocess.run(['pacat', '--playback', '--raw', '--format=s16le', '--rate=24000', '--channels=1',
                     '--device=' + sink, '--client-name=Jetson Voice', '--stream-name=Speech echo'],

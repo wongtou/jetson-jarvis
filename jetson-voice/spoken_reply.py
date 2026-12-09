@@ -7,6 +7,8 @@ CHUNK = 64
 FIRST_PAGE = 100
 NEXT_PAGE = 180
 SENTENCE = re.compile(r'[。！？!?\n]+[”’」』）]*|\.(?=\s|$)')
+# Filter before splitting, so even a phrase across a chunk boundary is covered.
+RESERVED_STOP = re.compile(r'先[\W_]*[这這][\W_]*[样樣]')
 CLAUSE = re.compile(r'[，；：、;:]|,(?!\d)|\s+')
 DETAIL = re.compile(r'详细|仔细讲|展开|完整|从头到尾|讲完|说完|逐步|一步一步|'
                     r'分步骤|讲.{0,6}故事|读.{0,3}全文')
@@ -52,7 +54,8 @@ class Conversation:
         self.remaining = deque()
 
     def begin_reply(self, question, reply):
-        self.remaining = deque(split_speech(reply['content']))
+        spoken = RESERVED_STOP.sub('结束口令', reply['content'])
+        self.remaining = deque(split_speech(spoken))
         self.question = question
         self.heard = dict(reply, content='')
 

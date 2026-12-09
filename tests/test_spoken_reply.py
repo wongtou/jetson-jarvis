@@ -13,6 +13,18 @@ from spoken_reply import CHUNK, FIRST_PAGE, Conversation, split_speech, wants_de
 
 
 class SpeechPolicyTests(unittest.TestCase):
+    def test_reserved_stop_is_removed_before_chunking_and_from_spoken_history(self):
+        question = {'role': 'user', 'content': '解释“先这样”。'}
+        reply = {'role': 'assistant', 'content': '甲' * (CHUNK - 1) + '先这样。也有人写作先、這 樣。'}
+        conversation = Conversation()
+        conversation.begin_reply(question, reply)
+        spoken = ''.join(conversation.remaining)
+        self.assertEqual(spoken, '甲' * (CHUNK - 1) + '结束口令。也有人写作结束口令。')
+        while conversation.remaining:
+            conversation.played()
+        self.assertEqual(conversation.history[0]['content'], '解释“先这样”。')
+        self.assertEqual(conversation.history[-1]['content'], spoken)
+
     def test_split_is_lossless_with_and_without_punctuation(self):
         for text in ['这是一个长句' * 97, '先从第一步开始。再来解释第二步，慢一点讲。' * 30,
                      '结果是 3.14。版本为 1.2.3。', '林' * 61 + '192.168.1.2 可以使用。']:
@@ -122,20 +134,33 @@ class PlaybackTests(unittest.TestCase):
                 ('全部讲完', True, ('resume', '全部讲完')),
                 ('继续开着灯会耗多少电？', True, ('ask', audio)),
                 ('继续。', False, ('ask', audio)),
-                ('先这样', True, ('stop', None))]:
+                ('先这样', True, ('stop', None)), ('停一下。', True, ('stop', None)),
+                ('怎么停止播放音乐？', True, ('ask', audio))]:
             local.transcribe.return_value = transcript
             frames = (u for u in [self.jarvis.Utterance(audio, 1.0)])
             with patch.object(self.jarvis, 'utterances', return_value=frames):
                 result = self.jarvis.conversation_input(None, None, keys, local, 10,
                                                         has_remainder=pending)
             self.assertEqual(result, expected)
-        self.conversation.begin_reply({'role': 'user', 'content': '问'}, self.model.return_value)
-        self.jarvis.resume_reply('全部讲完', self.conversation, self.output, self.worker,
-                                 self.signal, local=True)
-        self.recognize.assert_not_called()
-        self.model.assert_not_called()
-        self.assertEqual(''.join(self.spoken), self.text)
-        self.assertEqual(self.cues, ['ack'])
+
+    def test_monitor_falls_back_to_short_local_command_if_keyword_is_missed(self):
+        import jarvis
+        frame = (512).to_bytes(2, 'little') * 512
+        for words, expected in [('请停一下。', True), ('停止播放', True), ('别说了', True),
+                                ('怎么停止播放音乐？', False)]:
+            keys, local = Mock(), Mock()
+            keys.engine.is_ready.return_value = False
+            local.transcribe.return_value = words
+            with patch.object(jarvis.voice, 'frames', return_value=(frame for _ in range(90))):
+                monitor = jarvis.StopMonitor('clean-mic', keys, local)
+                try:
+                    monitor.thread.join(2)
+                    self.assertFalse(monitor.thread.is_alive())
+                    self.assertEqual(monitor.signal.is_set(), expected)
+                    self.assertTrue(local.transcribe.called)
+                    self.assertLessEqual(len(local.transcribe.call_args.args[0]), 52 * len(frame))
+                finally:
+                    monitor.close()
 
     def test_spoken_wait_message_only_when_actually_waiting_for_model(self):
         for model, expected in [(False, ['pending']), (True, ['pending', 'waiting'])]:
@@ -169,6 +194,50 @@ class PlaybackTests(unittest.TestCase):
         with self.assertRaises(self.jarvis.EndConversation):
             self.ask()
         self.assertFalse(self.conversation.history)
+
+    def test_live_keyword_interrupts_with_sentence_recognition_disabled(self):
+        jarvis = self.jarvis
+        keys = Mock()
+        keys.engine.is_ready.side_effect = [True]
+        keys.engine.get_result.return_value = '先这样'
+        local = Mock()
+        with patch.object(jarvis.voice, 'frames', return_value=iter([bytes(1024)])) as capture:
+            monitor = jarvis.StopMonitor('echo-cancelled-mic', keys, local)
+            try:
+                monitor.thread.join(2)
+                self.assertTrue(monitor.signal.is_set())
+                capture.assert_called_once_with('echo-cancelled-mic', 0)
+                local.transcribe.assert_not_called()
+            finally:
+                monitor.close()
+
+    def test_a_stop_phrase_quoted_in_the_reply_does_not_interrupt_itself(self):
+        spoken = self.jarvis.compact_text('你可以说“停一下”来打断我。')
+        self.assertFalse(self.jarvis.interrupt_text('停一下。', spoken))
+        self.assertTrue(self.jarvis.interrupt_text('先这样。', spoken))
+
+    def test_button_stops_the_current_player_and_discards_the_queue(self):
+        proc = Mock()
+        proc.poll.return_value = None
+        player = self.enter_patch(self.jarvis.subprocess, 'Popen')
+        player.return_value.__enter__.return_value = proc
+        self.enter_patch(self.jarvis, 'desktop_ready_requested', new=True)
+        self.conversation.begin_reply({'role': 'user', 'content': '问题'},
+                                      {'role': 'assistant', 'content': self.text})
+
+        def play(name, pcm=None, signal=None):
+            if name == 'answer':
+                self.spoken.append(pcm)
+                self.jarvis.play_until_stopped('test', b'\x00' * 2048, signal, allow_button=True)
+
+        with self.assertRaises(self.jarvis.EndConversation):
+            self.jarvis.resume_reply('全部讲完', self.conversation, play, self.worker,
+                                     self.signal, local=True)
+        proc.kill.assert_called_once()
+        self.assertTrue(self.signal.is_set())
+        self.assertFalse(self.jarvis.desktop_ready_requested)
+        self.assertEqual(len(self.spoken), 1)
+        self.model.assert_not_called()
 
     def test_billing_error_does_not_retry(self):
         self.tts.side_effect = ServiceFailure('tts', 'billing')

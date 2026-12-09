@@ -20,6 +20,7 @@ from jarvis_dialogue import request_reply
 from service_errors import ServiceFailure, service_call
 from spoken_reply import Conversation, FIRST_PAGE, NEXT_PAGE, wants_detail, wants_more
 from turn_status import LastTurn
+from usb_audio import interrupt_devices
 
 ROOT = Path(__file__).resolve().parent
 RATE = 16000
@@ -48,9 +49,24 @@ def check_stopped(signal):
         raise EndConversation()
 
 
+INTERRUPT = re.compile(
+    r'(?:贾维斯)?(?:请)?(先这样|先就这样|停一下|停止播放|暂停播放|暂停|打住|'
+    r'别说了|别讲了|别念了|不用讲了)(?:吧|了)?'
+)
+
+
+def compact_text(text):
+    return re.sub(r'[\W_]+', '', text).replace('這', '这').replace('樣', '样')
+
+
+def interrupt_text(text, playback_text=''):
+    match = INTERRUPT.fullmatch(compact_text(text))
+    return bool(match and match[1] not in playback_text)
+
+
 def stop_text(text):
-    compact = re.sub(r'[\W_]+', '', text).replace('這', '这').replace('樣', '样')
-    return STOP in compact or '先就这样' in compact
+    compact = compact_text(text)
+    return STOP in compact or '先就这样' in compact or interrupt_text(text)
 
 
 class Keywords:
@@ -83,35 +99,82 @@ class LocalCommands:
         self.asr = sherpa_onnx.OfflineRecognizer.from_paraformer(
             tokens=str(folder / 'tokens.txt'), paraformer=str(folder / 'model.int8.onnx'),
             num_threads=2)
+        self.lock = Lock()
 
     def transcribe(self, pcm):
         stream = self.asr.create_stream()
         stream.accept_waveform(RATE, np.frombuffer(pcm, '<i2').astype('float32') / 32768)
-        self.asr.decode_stream(stream)
+        with self.lock:
+            self.asr.decode_stream(stream)
         return stream.result.text
 
 
 class StopMonitor:
-    """A local keyword-only microphone stream stays open across prompts and playback."""
-    def __init__(self, mic, keys):
+    """Spot stop words continuously; confirm short commands locally during a reply."""
+    def __init__(self, mic, keys, commands):
         self.signal = Event()
         self.closed = Event()
-        self.thread = Thread(target=self.listen, args=(mic, keys.engine), daemon=True)
+        self.busy = Event()
+        self.busy.set()
+        self.playback = ('', 0.)
+        self.thread = Thread(target=self.listen, args=(mic, keys.engine, commands), daemon=True)
         self.thread.start()
 
-    def listen(self, mic, engine):
+    def hears_interrupt(self, text):
+        spoken, until = self.playback
+        return interrupt_text(text, spoken if time.monotonic() < until else '')
+
+    def listen(self, mic, engine, commands):
         try:
             stream = engine.create_stream()
-            with closing(voice.frames(mic, 0)) as frames:
+            recent = deque(maxlen=52)  # 1.66 seconds; overlapping windows do not require a quiet gap.
+            hop = 0
+            pending = None
+            with ThreadPoolExecutor(max_workers=1) as verifier, closing(voice.frames(mic, 0)) as frames:
                 for frame in frames:
                     if self.closed.is_set():
                         return
-                    stream.accept_waveform(RATE, np.frombuffer(frame, '<i2').astype('float32') / 32768)
+                    samples = np.frombuffer(frame, '<i2').astype('float32') / 32768
+                    stream.accept_waveform(RATE, samples)
                     while engine.is_ready(stream):
                         engine.decode_stream(stream)
-                        if engine.get_result(stream) == STOP:
+                        hit = engine.get_result(stream)
+                        if hit and (hit == STOP or self.busy.is_set()) and self.hears_interrupt(hit):
+                            event('本地中断：离线关键词')
                             self.signal.set()
                             return
+                        if hit:
+                            engine.reset_stream(stream)
+                    if pending is not None and pending.done():
+                        try:
+                            text = pending.result()
+                        except Exception as exc:
+                            event('本地短句复核不可用：' + type(exc).__name__)
+                            commands = None
+                        else:
+                            if self.busy.is_set() and self.hears_interrupt(text):
+                                event('本地中断：离线短句')
+                                self.signal.set()
+                                return
+                        pending = None
+                    if not self.busy.is_set():
+                        recent.clear()
+                        hop = 0
+                        continue
+                    recent.append(frame)
+                    hop += 1
+                    if hop < 18 or pending is not None or commands is None:
+                        continue
+                    hop = 0
+                    pcm = np.frombuffer(b''.join(recent), '<i2').astype('float32')
+                    peak = np.max(np.abs(pcm))
+                    if peak < 150:
+                        continue
+                    # The echo canceller can leave a distant speaker quiet. Apply bounded,
+                    # window-wide gain to preserve Mandarin syllables and avoid clipping.
+                    pcm *= min(8., 16000. / peak)
+                    # Keep reading the live keyword stream while the larger model decodes.
+                    pending = verifier.submit(commands.transcribe, pcm.astype('<i2').tobytes())
         except Exception as exc:
             event('本地结束监听异常：' + type(exc).__name__)
 
@@ -121,7 +184,8 @@ class StopMonitor:
         self.thread.join(timeout=3)
 
 
-def play_until_stopped(sink, pcm, signal):
+def play_until_stopped(sink, pcm, signal, *, allow_button=False):
+    global desktop_ready_requested
     check_stopped(signal)
     if signal is None:
         voice.play(sink, pcm)
@@ -135,6 +199,9 @@ def play_until_stopped(sink, pcm, signal):
             deadline = time.monotonic() + len(pcm) / 48000 + 10
             try:
                 while proc.poll() is None:
+                    if allow_button and desktop_ready_requested:
+                        desktop_ready_requested = False
+                        signal.set()
                     if signal.wait(.04):
                         raise EndConversation()
                     if time.monotonic() >= deadline:
@@ -379,6 +446,12 @@ def run(sink, show_text, on_start):
     process_signals.signal(process_signals.SIGUSR1, request_desktop_ready)
     mic = voice.pulse_device('sources')
     subprocess.run(['pactl', 'set-source-mute', mic, '0'], check=True)
+    try:
+        stop_mic, playback_sink = interrupt_devices(mic, sink)
+        event('播放中断已启用回声消除')
+    except (OSError, subprocess.SubprocessError) as exc:
+        event('回声消除不可用，使用 USB 原声监听：' + type(exc).__name__)
+        stop_mic, playback_sink = mic, sink
     vad, keys = voice.VoiceActivity(), Keywords()
     stop_keys, local_commands = Keywords(stop_only=True), LocalCommands()
     sounds = {p.stem: p.read_bytes() for p in (ROOT / 'sounds').glob('*.pcm')
@@ -388,11 +461,19 @@ def run(sink, show_text, on_start):
     def output(name, pcm=None, signal=None):
         check_stopped(signal)
         event('播放 ' + name)
+        spoken = compact_text(conversation.remaining[0]) if name == 'answer' else ''
+        if spoken:
+            monitor.playback = (spoken, float('inf'))
         try:
-            play_until_stopped(sink, sounds[name] if pcm is None else pcm, signal)
+            play_until_stopped(playback_sink, sounds[name] if pcm is None else pcm, signal,
+                               allow_button=(name == 'answer'))
         except (OSError, RuntimeError, subprocess.SubprocessError):
             last_turn.finish('audio')
             raise
+        finally:
+            if spoken:
+                # The recognizer can still be decoding the tail after the speaker stops.
+                monitor.playback = (spoken, time.monotonic() + 1.7)
 
     def settings_feedback(names, signal):
         pcm = b''.join(admin_sounds[name] if name in admin_sounds else sounds[name] for name in names)
@@ -408,6 +489,8 @@ def run(sink, show_text, on_start):
     with ExitStack() as session:
         while True:
             try:
+                if monitor:
+                    monitor.busy.clear()
                 action, value = conversation_input(
                     mic, vad, keys, local_commands, deadline, monitor.signal if monitor else None,
                     on_start, has_remainder=bool(conversation.remaining), settings_mode=settings_mode)
@@ -417,10 +500,12 @@ def run(sink, show_text, on_start):
                     output('桌面就绪播报', (ROOT / 'sounds/startup-ready.pcm').read_bytes())
                     continue
                 if action in ('wake', 'ask', 'admin-wake', 'admin-command') and monitor is None:
-                    monitor = StopMonitor(mic, stop_keys)
+                    monitor = StopMonitor(stop_mic, stop_keys, local_commands)
                     worker = ThreadPoolExecutor(max_workers=1)
                     session.callback(worker.shutdown, wait=False)
                     session.callback(monitor.close)
+                if monitor:
+                    monitor.busy.set()
                 if action in ('admin-wake', 'admin-command'):
                     waiting_for_question = False
                     if not settings_mode:

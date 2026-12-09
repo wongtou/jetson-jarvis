@@ -1,2 +1,4 @@
-x iān zh è y àng @先这样
-x iān zh èi y àng @先这样
+x iān zh è y àng :2.5 #0.15 @先这样
+x iān zh èi y àng :2.5 #0.15 @先这样
+t íng y í x ià @停一下
+t íng zh ǐ b ō f àng @停止播放
