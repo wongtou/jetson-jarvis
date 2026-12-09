@@ -4,7 +4,7 @@ import argparse
 import base64
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, ExitStack, suppress
+from contextlib import contextmanager, suppress
 import fcntl
 import json
 import os
@@ -26,8 +26,11 @@ from spoken_numbers import spoken_numbers
 
 
 ASR = 'qwen3-asr-flash-realtime'
-TTS = 'qwen3-tts-flash-realtime'
-TTS_VOICE = 'Andre'
+TTS = 'qwen-audio-3.1-tts-flash'
+TTS_URL = 'wss://dashscope.aliyuncs.com/api-ws/v1/inference'
+TTS_VOICE = 'longshuo_v3.1'
+TTS_INSTRUCTIONS = ('像一位在工作台旁汇报情况的专业助手。语气冷静、自然、克制，音量和语速平稳。'
+                    '音调起伏小，重点只作轻微强调，陈述句末自然收住。数字和单位读清楚，短句之间稍作停顿。')
 BASE = 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model='
 FRAME = 512  # 32 milliseconds at 16 kHz
 
@@ -119,34 +122,62 @@ def transcribe(chunks):
 
 
 class SpeechSession:
-    """One commit per segment, all on the same connection until it fails or closes."""
+    """Send one speech task per segment and reuse the connection between segments."""
     def __init__(self):
-        self.connections = ExitStack()
         self.ws = None
 
     def close(self):
-        self.connections.close()
-        self.ws = None
+        if self.ws is not None:
+            with suppress(websocket.WebSocketException, OSError):
+                self.ws.close(timeout=1)
+            self.ws = None
 
     def synthesize(self, text, *, checkpoint=None):
-        if self.ws is None:
-            settings = {'voice': TTS_VOICE, 'mode': 'commit', 'response_format': 'pcm', 'sample_rate': 24000}
-            self.ws = self.connections.enter_context(cloud(TTS, settings))
         if checkpoint:
             checkpoint()
-        send(self.ws, 'input_text_buffer.append', text=spoken_numbers(text))
-        send(self.ws, 'input_text_buffer.commit')
+        if self.ws is None:
+            key = os.environ.get('DASHSCOPE_API_KEY')
+            if not key:
+                raise ProviderError('missing_api_key')
+            self.ws = websocket.create_connection(TTS_URL, timeout=15, suppress_origin=True,
+                                                  header={'Authorization': 'Bearer ' + key})
+        task = uuid4().hex
+
+        def command(action, payload):
+            self.ws.send(json.dumps({'header': {'action': action, 'task_id': task, 'streaming': 'duplex'},
+                                     'payload': payload}, ensure_ascii=False))
+
+        parameters = {'voice': TTS_VOICE, 'format': 'pcm', 'sample_rate': 24000,
+                      'text_type': 'PlainText', 'instruction': TTS_INSTRUCTIONS}
+        command('run-task', {'task_group': 'audio', 'task': 'tts', 'function': 'SpeechSynthesizer',
+                             'model': TTS, 'parameters': parameters, 'input': {}})
         audio = bytearray()
         deadline = time.monotonic() + 120
         while True:
             if checkpoint:
                 checkpoint()
-            event = receive(self.ws, deadline)
-            if event['type'] == 'response.audio.delta':
-                audio.extend(base64.b64decode(event['delta'], validate=True))
-            elif event['type'] == 'response.done':
-                if not audio or event.get('response', {}).get('status') not in (None, 'completed'):
-                    raise RuntimeError('语音合成未完成或没有返回音频。')
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('语音合成等候超时')
+            self.ws.settimeout(min(15, remaining))
+            packet = self.ws.recv()
+            if not packet:
+                raise ConnectionResetError('语音合成连接已关闭')
+            if isinstance(packet, bytes):
+                audio.extend(packet)
+                continue
+            header = json.loads(packet)['header']
+            if header.get('task_id') != task:
+                raise RuntimeError('语音合成返回了其他任务的事件')
+            event = header['event']
+            if event == 'task-failed':
+                raise ProviderError(header.get('error_code'), header.get('error_message'))
+            if event == 'task-started':
+                command('continue-task', {'input': {'text': spoken_numbers(text)}})
+                command('finish-task', {'input': {}})
+            elif event == 'task-finished':
+                if not audio or len(audio) % 2:
+                    raise RuntimeError('语音合成没有返回完整音频。')
                 return bytes(audio)
 
 

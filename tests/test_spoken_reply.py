@@ -1,4 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
+import json
+import os
 from pathlib import Path
 import sys
 from threading import Event
@@ -24,6 +26,47 @@ class SpeechPolicyTests(unittest.TestCase):
         self.assertFalse(wants_more('继续开着空调会耗多少电？'))
         self.assertTrue(wants_detail('详细介绍一下月相变化。'))
         self.assertFalse(wants_detail('不用详细讲，一句话就行。'))
+
+
+@unittest.skipUnless(sys.platform.startswith('linux'), 'requires Jetson audio dependencies')
+class SpeechSessionTests(unittest.TestCase):
+    def test_style_is_separate_from_spoken_text_and_socket_is_reused(self):
+        import voice
+        socket = Mock()
+        sent = []
+        socket.send.side_effect = lambda frame: sent.append(json.loads(frame))
+        def event(kind):
+            return json.dumps({'header': {'event': kind, 'task_id': sent[-1]['header']['task_id']}})
+        packets = iter([lambda: event('task-started'), lambda: b'12', lambda: b'34',
+                        lambda: event('task-finished')] * 2)
+        socket.recv.side_effect = lambda: next(packets)()
+        with patch.dict(os.environ, DASHSCOPE_API_KEY='test'), \
+                patch.object(voice.websocket, 'create_connection', return_value=socket) as connect:
+            session = voice.SpeechSession()
+            try:
+                for _ in range(2):
+                    self.assertEqual(session.synthesize('当前为24度。'), b'1234')
+            finally:
+                session.close()
+        connect.assert_called_once()
+        self.assertEqual(sent[0]['payload']['parameters']['instruction'], voice.TTS_INSTRUCTIONS)
+        self.assertEqual(sent[1]['payload']['input'], {'text': '当前为二十四度。'})
+        self.assertNotEqual(sent[0]['header']['task_id'], sent[3]['header']['task_id'])
+
+    def test_failed_task_surfaces_provider_error_without_playing_partial_audio(self):
+        import voice
+        from service_errors import ProviderError
+        socket = Mock()
+        session = voice.SpeechSession()
+        session.ws = socket
+        def failure():
+            task = json.loads(socket.send.call_args.args[0])['header']['task_id']
+            return json.dumps({'header': {'event': 'task-failed', 'task_id': task, 'error_code': 'Throttling'}})
+        packets = iter([lambda: b'12', failure])
+        socket.recv.side_effect = lambda: next(packets)()
+        with self.assertRaises(ProviderError) as error:
+            session.synthesize('测试。')
+        self.assertEqual(error.exception.code, 'Throttling')
 
 
 @unittest.skipUnless(sys.platform.startswith('linux'), 'requires Jetson audio dependencies')

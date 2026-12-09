@@ -83,7 +83,7 @@ aliyun bssopenapi QueryAccountBalance --region cn-qingdao --profile jarvis-billi
 | 让等待和追问更自然 | 听到问题后先播放本地应答音。语音识别或合成较慢时响一声短提示音，对话模型等待约 10 秒时才播报“等待结果”。回答播完开始计算 15 秒续聊窗口，窗口内开口可以把话说完。超时或主动结束会清空本轮本地历史。 | [对话循环](jetson-voice/jarvis.py) |
 | 控制长答和中途恢复 | 普通问题首次最多播 100 个字符，优先在句末停顿。“继续”每次最多再播 180 个字符，使用内存中的余文。明确要求详述时分段读完。每段最多 64 个原文字符，同次播报复用语音连接，播放上一段时准备下一段。合成遇到断网会重试当前段一次。合成仍报网络或服务错误时，可在本地提示后 15 秒内要求续播。播放完成的段落才计入本地对话历史。 | [分段和播放进度](jetson-voice/spoken_reply.py) · [播报流程](jetson-voice/jarvis.py) |
 | 选择对话后端 | 基础安装使用百炼 `qwen-flash`。启用网页桥接后，在同一轮里沿用网页会话 ID，以便直接在原对话框追问。系统提示要求简短、适合朗读的中文回答。网页处理的是识别后的文字，音频仍由百炼处理。 | [jarvis_dialogue.py](jetson-voice/jarvis_dialogue.py) · [网页适配补丁](web/jetson.patch) |
-| 做好声音和故障反馈 | 动态回答用 `Andre` 音色，数字在送去合成前先按中文规则转换。启动、就绪、等待、关闭、网络或额度等固定提示保存在本地，播放这些提示无需重新合成。 | [数字朗读](jetson-voice/spoken_numbers.py) · [错误分类](jetson-voice/service_errors.py) · [提示音](jetson-voice/sounds) |
+| 做好声音和故障反馈 | 动态回答用百炼 `qwen-audio-3.1-tts-flash` 的“龙硕”男声。每段都指定平稳语速、轻重音和收住句尾，数字先转成中文再朗读。常用提示预先合成并保存在本地，断网也能播放。 | [朗读风格](jetson-voice/voice.py) · [数字朗读](jetson-voice/spoken_numbers.py) · [提示音](jetson-voice/sounds) |
 | 脱离 Windows 独立运行 | 桌面按钮和板载按键都控制同一个 systemd 用户服务。启动时先播报并加载模型，收到麦克风音频后才报告就绪。KEY1 启动、KEY2 关闭，按键监听可随用户会话启动。 | [启动与关闭播报](jetson-voice/jarvis_startup.py) · [实体按键](jetson-voice/jarvis_buttons.py) · [用户服务](systemd) |
 
 听到“想接着听，就说继续”时，余下的文字已经在 Jetson 的内存里。在续聊窗口内说“继续”或“全部讲完”，板上的离线语音模型会先识别口令。命中后直接把余文送去语音合成。若本地没认出，云端语音识别还有一次匹配机会。“继续开着灯会耗多少电”这样有新内容的问题仍会交给对话模型。
@@ -203,6 +203,8 @@ done
 ## 使用官方 ChatGPT 套餐回答
 
 本地部署的贾维斯可以使用 OpenAI 的 Sign in with ChatGPT。授权后，Jetson 把当前问题和本轮近期对话发到官方 Responses API。短回答提示、15 秒追问和本地结束口令照常使用。语音识别和朗读继续使用百炼。
+
+要调整朗读的情绪、节奏或重音，可以修改 `voice.py` 中的 `TTS_INSTRUCTIONS` 并重启贾维斯。它对实时生成的回答生效。固定提示使用 `sounds/` 中的录音，更换这些提示的语气需要重新合成音频。该语音模型按输入和输出 Token 计费。[百炼实时语音合成](https://help.aliyun.com/zh/model-studio/realtime-tts-user-guide) · [模型计费](https://help.aliyun.com/zh/model-studio/qwen-audio-3-1-tts-flash)
 
 1. 若只消费 Plus 包含的额度，在 ChatGPT 的“设置 → 用量”中关闭“允许应用在套餐额度用完后使用额外点数”。账号没有此选项时，应用无法使用这些点数。额度用尽时贾维斯会报告错误。
 2. 在已经配置好语音环境的 Jetson 上执行以下命令。在 Jetson 浏览器打开终端显示的本机链接，选择个人 Plus 账号并同意共享套餐用量。通过 SSH 在 Windows 授权时，在 SSH 连接上转发同一端口，例如 `ssh -L 18455:127.0.0.1:18455 用户@板子地址`。
