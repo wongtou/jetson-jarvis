@@ -581,7 +581,6 @@ def run(sink, show_text, on_start):
                     settings_mode = True
                     if action == 'admin-wake':
                         organizer.pending = None
-                        settings_feedback(['ready'], monitor.signal)
                     else:
                         turn_signal = monitor.signal
                         def wait_local(job):
