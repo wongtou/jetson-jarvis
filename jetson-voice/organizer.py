@@ -1,5 +1,8 @@
 """Local admin intents and short-lived confirmation state."""
 
+import hashlib
+import json
+from pathlib import Path
 import re
 import time
 import unicodedata
@@ -15,8 +18,28 @@ def normalized(text):
     return re.sub(r"[\s，,。！？!?、“”]", "", unicodedata.normalize("NFKC", text)).lower()
 
 
+def guide_sections():
+    folder = Path(__file__).resolve().parent / "guide"
+    text = (folder / "使用说明书.md").read_text(encoding="utf8")
+    paragraphs = text.strip().split("\n\n")[1:]
+    index = json.loads((folder / "sections.json").read_text(encoding="utf8"))
+    sizes = index["frames"]
+    if (index["text_sha256"] != hashlib.sha256(text.encode()).hexdigest()
+            or len(sizes) != len(paragraphs) or not all(isinstance(n, int) and n > 0 for n in sizes)):
+        raise ValueError("说明书文字和录音版本不一致")
+    with wave.open(str(folder / "使用说明书.wav"), "rb") as stream:
+        if (stream.getnchannels(), stream.getsampwidth(), stream.getframerate()) != (1, 2, 24000):
+            raise ValueError("说明书录音格式异常")
+        if stream.getnframes() != sum(sizes):
+            raise ValueError("说明书录音不完整")
+        for paragraph, size in zip(paragraphs, sizes):
+            yield paragraph, stream.readframes(size)
+
+
 def intent(text):
     s = normalized(text)
+    if re.fullmatch(r"(?:奥特曼)?(?:请|帮我|我想)?(?:播放|播一下|听听|听|读一下|打开|念一下)?(?:使用|操作)?说明书(?:吧)?", s):
+        return "manual"
     if s in ("帮助", "设置帮助", "你能做什么", "有哪些设置", "有什么功能", "设置能做什么"):
         return "help"
     # An action mentioned inside dictated text or a reminder is content, not a second command.
@@ -45,9 +68,9 @@ def intent(text):
     if re.search(r"网络|联网|无线网|wi[-‑]?fi|网名|(?<![a-z])ip(?![a-z])|爱皮地址|网际网路|互联网", s):
         if not re.search(r"提醒|闹钟|分钟后|点.*叫我|帮我记", s):
             return "network"
-    if "取消" in s and re.search(r"提醒|闹钟|定时器", s):
+    if "取消" in s and re.search(r"提醒|闹钟|定时器|倒计时", s):
         return "cancel-alarm"
-    if re.search(r"(?:查看|查询|有哪些|列出|看看).*(?:提醒|闹钟|定时器)|(?:提醒|闹钟)列表", s):
+    if re.search(r"(?:查看|查询|有哪些|列出|看看).*(?:提醒|闹钟|定时器|倒计时|日历)|(?:提醒|闹钟|倒计时)列表", s):
         return "agenda"
     if re.search(
         r"提醒|定时器|计时器|倒计时|闹钟|叫我|(?:分钟|小时|秒)(?:以|之)?后|(?:明天|后天|[月号日]).*[点时]|[点时].*(?:分|半)",
@@ -121,7 +144,11 @@ class Organizer:
                 return True
         if not act:
             return False
-        if act == "help":
+        if act == "manual":
+            for paragraph, pcm in guide_sections():
+                checkpoint()
+                say(paragraph, recording=pcm)
+        elif act == "help":
             say("可以查网络、设提醒、开关长记忆、口述或查询笔记，也可以离线录音和解析录音。原有的音量、模型和账户查询也可以用。")
         elif act == "network":
             say(wait(network_status))
@@ -156,14 +183,10 @@ class Organizer:
                 )
         elif act == "agenda":
             rows = self.store.pending()
-            say(
-                "没有待办提醒。"
-                if not rows
-                else f"有{len(rows)}条提醒。最近一条是"
-                + time_words(rows[0]["due"])
-                + "，"
-                + rows[0]["message"]
-            )
+            say(f"有{len(rows)}条提醒。" if rows else "没有待办提醒。")
+            for row in rows:
+                checkpoint()
+                say(time_words(row["due"]) + "，" + row["message"] + "。")
         elif act in ("remember", "forget", "memory-status"):
             if act == "remember" and self.memory is None:
                 self.memory = ArchiveChat()

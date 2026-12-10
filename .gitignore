@@ -17,5 +17,6 @@ codex-quota/
 .aliyun/
 last-turn.status
 /jetson-voice/models/stop-asr/model.int8.onnx
+/jetson-voice/models/reminder-voice/
 /windows-debug/fixtures/
 /windows-debug/recordings/

@@ -1,18 +1,15 @@
 """Local Mandarin calendar expressions, Wi-Fi status and offline speech."""
 
 from datetime import datetime, timedelta
-import io
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import urllib.request
-import wave
 
-from spoken_numbers import spoken_numbers
+from offline_speech import local_pcm  # Re-export for existing local voice callers.
 
 DIGITS = "零一二三四五六七八九"
 NUM = r"[0-9零〇一二两三四五六七八九十百千]+"
@@ -132,23 +129,6 @@ def time_words(ts):
     return f"{value.month}月{value.day}日{value.hour}点{value.minute:02d}分" + (
         f"{value.second}秒" if value.second else ""
     )
-
-
-def local_pcm(text):
-    import audioop  # Jetson voice runtime uses Python 3.10.
-
-    exe = shutil.which("espeak-ng") or str(Path.home() / ".local/bin/espeak-ng")
-    wav = subprocess.run(
-        [exe, "-v", "cmn", "-s", "180", "--stdout", "--stdin"],
-        input=spoken_numbers(text).encode(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=30,
-        check=True,
-    ).stdout
-    with wave.open(io.BytesIO(wav)) as stream:
-        pcm = stream.readframes(stream.getnframes())
-        return audioop.ratecv(pcm, 2, 1, stream.getframerate(), 24000, None)[0]
 
 
 def internet_available():

@@ -123,6 +123,46 @@ class OrganizerTests(unittest.TestCase):
         self.assertNotIn(alert, saved)
         self.assertNotIn(stop, saved)
 
+    def test_multiple_timers_and_calendar_entries_keep_separate_deadlines_and_titles(self):
+        now = datetime.now()
+        date = now + timedelta(days=3)
+        labels = ["喝水", "起身", "开会", "读书"]
+        phrases = [
+            "半小时后提醒我喝水", "半小时后提醒我起身",
+            f"{date.month}月{date.day}号上午九点提醒我开会",
+            f"{date.month}月{date.day}号上午九点提醒我读书",
+        ]
+        with patch("organizer.time.time", return_value=now.timestamp()):
+            for phrase in phrases:
+                self.command(phrase)
+                self.command("确认")
+        reopened = Store(self.store.root)
+        entries = reopened.pending()
+        self.assertEqual([row["message"] for row in entries], labels)
+        self.assertEqual(entries[0]["due"], entries[1]["due"])
+        self.assertEqual(entries[2]["due"], entries[3]["due"])
+        self.say.reset_mock()
+        self.command("查看提醒")
+        self.assertEqual(self.say.call_args_list[0].args[0], "有4条提醒。")
+        for call, label in zip(self.say.call_args_list[1:], labels, strict=True):
+            self.assertIn(label, call.args[0])
+        for entry in entries:
+            self.assertEqual(reopened.pending(entries[-1]["due"])["id"], entry["id"])
+            reopened.delivered(entry["id"])
+        self.assertFalse(reopened.pending())
+
+    def test_manual_is_a_complete_local_recording_and_dictation_keeps_its_meaning(self):
+        for phrase in ("奥特曼说明书", "播放使用说明书", "说明书"):
+            self.assertEqual(intent(phrase), "manual")
+        self.assertEqual(intent("帮我记一下说明书的位置"), "note")
+        self.assertTrue(self.command("说明书"))
+        calls = self.say.call_args_list
+        self.assertIn("贾维斯", calls[0].args[0])
+        self.assertIn("奥特曼说明书", calls[-1].args[0])
+        audio = b"".join(call.kwargs["recording"] for call in calls)
+        self.assertGreater(len(audio), 20 * 48000)
+        self.assertLess(len(audio), 90 * 48000)
+
     def test_long_memory_survives_exit_but_not_disable_or_restart(self):
         self.command("打开长记忆")
         m = self.org.memory

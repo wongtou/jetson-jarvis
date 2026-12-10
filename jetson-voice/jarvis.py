@@ -479,18 +479,18 @@ def run(sink, show_text, on_start):
               if not p.name.startswith('startup-')}
     admin_sounds = {p.stem: p.read_bytes() for p in (ROOT / 'sounds/admin').glob('*.pcm')}
 
-    def output(name, pcm=None, signal=None):
+    def output(name, pcm=None, signal=None, *, spoken_text=""):
         if signal is None and alarm_gate.active():
             return
         if signal is not None:
             check_stopped(signal)
         event('播放 ' + name)
-        spoken = compact_text(conversation.remaining[0]) if name == 'answer' else ''
-        if spoken:
+        spoken = compact_text(conversation.remaining[0] if name == 'answer' else spoken_text)
+        if spoken and monitor:
             monitor.playback = (spoken, float('inf'))
         try:
             play_until_stopped(playback_sink, sounds[name] if pcm is None else pcm, signal,
-                               allow_button=(name == 'answer'))
+                               allow_button=(name in ('answer', '说明书', '本地设置')))
         except AlarmDue:
             if signal is not None:
                 raise
@@ -498,7 +498,7 @@ def run(sink, show_text, on_start):
             last_turn.finish('audio')
             raise
         finally:
-            if spoken:
+            if spoken and monitor:
                 # The recognizer can still be decoding the tail after the speaker stops.
                 monitor.playback = (spoken, time.monotonic() + 1.7)
 
@@ -506,8 +506,21 @@ def run(sink, show_text, on_start):
         pcm = b''.join(admin_sounds[name] if name in admin_sounds else sounds[name] for name in names)
         output('设置反馈', pcm, signal)
 
-    def say(text):
-        output('本地设置', local_pcm(text), monitor.signal if monitor else None)
+    def say(text, *, recording=None):
+        signal = monitor.signal if monitor else None
+        if recording is not None:
+            output('说明书', recording, signal, spoken_text=text)
+            return
+        if signal is None:
+            pcm = local_pcm(text)
+        else:
+            task = worker.submit(local_pcm, text)
+            while not task.done():
+                check_stopped(signal)
+                signal.wait(.05)
+            check_stopped(signal)
+            pcm = task.result()
+        output('本地设置', pcm, signal, spoken_text=text)
 
     def capture_entry(kind, initial=''):
         nonlocal archive_keys, monitor

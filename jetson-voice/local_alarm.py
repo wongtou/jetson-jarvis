@@ -1,5 +1,6 @@
 """Priority gate and independent systemd user service for persistent offline reminders."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import fcntl
 import math
@@ -51,12 +52,15 @@ def chime():
 
 
 def deliver(store, gate, row, play):
-    speech = local_pcm("时间到了。" + row["message"])
     with gate.ringing():
-        time.sleep(0.25)
         if not store.still_pending(row["id"]):
             return
-        play(chime() + speech)
+        # Start the chime on time even on the neural voice's first (cold) synthesis.
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            speech = worker.submit(local_pcm, "时间到了。" + row["message"])
+            time.sleep(0.25)
+            play(chime())
+            play(speech.result())
         time.sleep(0.4)  # Drain room echo before the microphone resumes.
         store.delivered(row["id"])
 
