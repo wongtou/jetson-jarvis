@@ -60,7 +60,10 @@ def deliver(store, gate, row, play):
             speech = worker.submit(local_pcm, "时间到了。" + row["message"])
             time.sleep(0.25)
             play(chime())
-            play(speech.result())
+            message = speech.result()
+            play(message)
+            time.sleep(0.6)
+            play(message)
         time.sleep(0.4)  # Drain room echo before the microphone resumes.
         store.delivered(row["id"])
 

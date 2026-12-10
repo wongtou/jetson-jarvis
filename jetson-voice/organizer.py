@@ -103,29 +103,22 @@ class Organizer:
         s = normalized(text)
         act = intent(text)
         if self.pending:
-            if s in ("取消", "算了", "不要", "不用", "取消设置", "取消录音", "不录了"):
+            action, data = self.pending
+            if s in ("取消", "算了", "不要", "不用", "取消设置", "取消录音", "不录了", "取消笔记", "不记了"):
                 self.pending = None
                 say("已取消。")
                 return True
-            if s in (
-                "确认",
-                "确定",
-                "好的",
-                "好",
-                "是的",
-                "开始",
-                "确认开始",
-                "确定开始",
-                "开始录音",
-                "确认录音",
-                "确认保存",
-                "可以",
-                "对",
-            ):
-                action, data = self.pending
+            confirmations = ("确认", "确定", "好的", "好", "是的", "开始", "确认开始", "确定开始", "可以", "对")
+            if action == "record":
+                confirmations += ("开始录音", "确认录音")
+            if action in ("alarm", "cancel-alarm"):
+                confirmations += ("确认保存",)
+            if s in confirmations:
                 self.pending = None
                 if action == "record":
                     capture_entry("audio")
+                elif action == "note":
+                    capture_entry("note", data)
                 elif action == "cancel-alarm":
                     say("这条提醒已取消。" if self.store.cancel(data) else "这条提醒已经不在待办中。")
                 else:
@@ -198,7 +191,8 @@ class Organizer:
             say("要开始离线录音吗？请说确认开始，或说取消。")
         elif act == "note":
             first = re.search(r"(?:帮我记一下|帮我记下|帮我记住)[，,:： ]*(.+)", text)
-            capture_entry("note", first[1].strip() if first else "")
+            self.pending = ("note", first[1].strip() if first else "")
+            say("要开始口述笔记吗？请说确认开始，或说取消。")
         elif act == "parse" or act == "query":
 
             def parse():

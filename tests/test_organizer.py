@@ -85,6 +85,30 @@ class OrganizerTests(unittest.TestCase):
         self.command("确认开始")
         self.cap.assert_called_once_with("audio")
 
+    def test_note_captures_only_after_confirmation_and_keeps_inline_text(self):
+        self.command("开始口述笔记")
+        self.assertIn("确认开始", self.say.call_args.args[0])
+        self.cap.assert_not_called()
+        self.command("取消")
+        self.command("确认开始")
+        self.cap.assert_not_called()
+        self.command("帮我记一下蓝色雨伞")
+        self.org.leave()
+        self.command("确认开始")
+        self.cap.assert_not_called()
+        self.command("帮我记一下蓝色雨伞")
+        self.command("确认开始")
+        self.command("确认开始")
+        self.cap.assert_called_once_with("note", "蓝色雨伞")
+
+    def test_switching_from_a_pending_note_to_recording_asks_again(self):
+        self.command("帮我记一下蓝色雨伞")
+        self.command("开始录音")
+        self.cap.assert_not_called()
+        self.assertIn("离线录音", self.say.call_args.args[0])
+        self.command("确认开始")
+        self.cap.assert_called_once_with("audio")
+
     def test_timer_starts_at_confirmation_and_can_be_cancelled_by_voice(self):
         self.command("三秒后提醒我看炉子")
         with patch("organizer.time.time", return_value=3000):
@@ -269,21 +293,29 @@ class AlarmTests(unittest.TestCase):
             alarm, listener = AlarmGate(root / "lock"), AlarmGate(root / "lock")
             try:
 
-                def fail(audio):
+                played = []
+
+                def play(audio):
                     self.assertTrue(listener.active())
-                    raise OSError()
+                    self.assertTrue(store.still_pending(ident))
+                    played.append(audio)
+                    if len(played) == 3:
+                        raise OSError("second announcement interrupted")
 
                 with (
-                    patch("local_alarm.local_pcm", return_value=b"00"),
+                    patch("local_alarm.chime", return_value=b"bell"),
+                    patch("local_alarm.local_pcm", return_value=b"speech") as render,
                     patch("local_alarm.time.sleep"),
                 ):
                     with self.assertRaises(OSError):
-                        deliver(store, alarm, store.pending(2), fail)
+                        deliver(store, alarm, store.pending(2), play)
+                    self.assertEqual(played, [b"bell", b"speech", b"speech"])
+                    render.assert_called_once_with("时间到了。喝水")
                     self.assertFalse(listener.active())
                     self.assertEqual(store.pending(2)["id"], ident)
-                    deliver(
-                        store, alarm, store.pending(2), lambda pcm: self.assertTrue(listener.active())
-                    )
+                    deliver(store, alarm, store.pending(2), play)
+                    self.assertEqual(played[3:], [b"bell", b"speech", b"speech"])
+                    self.assertEqual(render.call_count, 2)
                     self.assertFalse(store.pending())
             finally:
                 alarm.file.close()
